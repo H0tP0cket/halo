@@ -636,7 +636,26 @@ def probe_and_screen(
                 if os.path.exists(xp):
                     os.remove(xp)
                 r = subprocess.run(
-                    [*pytest_prefix, sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", "-o", "junit_family=xunit2", f"--junitxml={xp}", *targets],
+                    [
+                        *pytest_prefix,
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "--tb=short",
+                        "-p",
+                        "no:cacheprovider",
+                        "-p",
+                        "no:rerunfailures",
+                        "-p",
+                        "no:shard",
+                        "-o",
+                        "addopts=",
+                        "-o",
+                        "junit_family=xunit2",
+                        f"--junitxml={xp}",
+                        *targets,
+                    ],
                     cwd=wdir,
                     env=make_env(wdir),
                     capture_output=True,
