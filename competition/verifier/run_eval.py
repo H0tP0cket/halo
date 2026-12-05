@@ -524,7 +524,15 @@ def call_chat_completion(
                     "worst_case_usd": prior_failed_wc,
                     "attempts": attempt + 1,
                 }
-            time.sleep(min(8.0, 1.5 * (attempt + 1)))
+            if exc.code == 429:
+                ra = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = float(ra) if ra else min(25.0, 3.0 * (2 ** attempt))
+                except ValueError:
+                    delay = min(25.0, 3.0 * (2 ** attempt))
+                time.sleep(max(1.0, min(30.0, delay)))
+            else:
+                time.sleep(min(8.0, 1.5 * (attempt + 1)))
         except urllib.error.URLError as exc:
             not_sent = _is_proven_not_sent_urlerror(exc)
             last_err = f"URLError:{exc.reason}"

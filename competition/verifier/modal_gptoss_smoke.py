@@ -18,14 +18,15 @@ import modal
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
 VOL_NAME = "halo-verifier-vol"
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 app = modal.App("halo-gptoss-b200-smoke")
-image = modal.Image.from_registry(HALO_IMAGE).add_local_dir(
-    str(REPO_ROOT),
-    remote_path="/workspace",
-    ignore=[".git", ".git/**", "checkpoints", "checkpoints/**", "*.log", "__pycache__", "**/__pycache__/**"],
-)
+image = modal.Image.from_registry(HALO_IMAGE)
+if modal.is_local():
+    image = image.add_local_dir(
+        str(Path(__file__).resolve().parents[2]),
+        remote_path="/workspace",
+        ignore=[".git", ".git/**", "checkpoints", "checkpoints/**", "*.log", "__pycache__", "**/__pycache__/**"],
+    )
 vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 
 
