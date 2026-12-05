@@ -365,7 +365,10 @@ def call_chat_completion(
             raise ValueError(f"reasoning_max_tokens ({reasoning_max_tokens}) must be in [0, max_tokens={max_tokens}).")
         payload["reasoning"] = {"max_tokens": int(reasoning_max_tokens)}
     elif reasoning_effort:
-        payload["reasoning"] = {"effort": reasoning_effort}
+        if is_openrouter:
+            payload["reasoning"] = {"effort": reasoning_effort}
+        else:
+            payload["reasoning_effort"] = reasoning_effort
     # Pin OpenRouter provider max_price (and optional quantization allowlist) so routing CANNOT
     # silently choose a pricier endpoint or downgrade to 4-bit quantization!
     if is_openrouter:
@@ -445,6 +448,7 @@ def call_chat_completion(
             choice = choices[0] or {}
             msg = choice.get("message") or {}
             content = str(msg.get("content") or "")
+            reasoning_content = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
             finish_reason = str(choice.get("finish_reason") or "")
             spend_guard.settle_attempt(
                 attempt_id=attempt_id,
@@ -483,6 +487,7 @@ def call_chat_completion(
                 "truncated_length": trunc_len,
                 "truncated_reasoning": (trunc_len and empty_content),
                 "content": content,
+                "reasoning_content": reasoning_content,
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
                 "cost_usd": actual if not has_unres else None,
@@ -594,8 +599,9 @@ def dry_run_pack_verification(
     arms: list[str],
     *,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
+    dev_pairs_path: Path = DEV_PAIRS_PATH,
 ) -> dict[str, Any]:
-    dev = json.loads(DEV_PAIRS_PATH.read_text())
+    dev = json.loads(Path(dev_pairs_path).read_text())
     items = dev["gate0b_slice"]
     iids = {x["instance_id"] for x in items}
     meta = load_task_metadata(iids)
@@ -771,6 +777,9 @@ def summarize_graded_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     n_catch_any = sum(1 for v in buggy_prompts.values() if any(r["tier"] == "CATCH" for r in v))
     n_clean_repro = sum(1 for r in clean_samples if r["tier"] == "REPRO")
     n_clean_fa = sum(1 for r in clean_samples if r["tier"] == "FALSE_ALARM")
+    n_clean_disagree = sum(1 for r in clean_samples if r["tier"] == "RESOLVED_AGENT_DISAGREEMENT")
+    n_env_broken = sum(1 for r in records if r["tier"] == "ENV_BROKEN")
+    n_buggy_fa = sum(1 for r in buggy_samples if r["tier"] == "FALSE_ALARM")
     kill_rates = [float(r.get("kill_rate", 0.0)) for r in buggy_samples if r["tier"] in ("CATCH", "REPRO")]
 
     max_k = max((len(v) for v in by_prompt.values()), default=0)
@@ -819,6 +828,10 @@ def summarize_graded_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         "buggy_catch_in_any_of_k": round(n_catch_any / max(1, len(buggy_prompts)), 4),
         "clean_repro_rate": round(n_clean_repro / max(1, len(clean_samples)), 4),
         "clean_false_alarm_per_sample": round(n_clean_fa / max(1, len(clean_samples)), 4),
+        "clean_resolved_disagreement_per_sample": round(n_clean_disagree / max(1, len(clean_samples)), 4),
+        "buggy_gold_fail_per_sample": round(n_buggy_fa / max(1, len(buggy_samples)), 4),
+        "overall_gold_fail_per_sample": round((n_clean_fa + n_buggy_fa) / max(1, len(records)), 4),
+        "env_broken_rate_itt": round(n_env_broken / max(1, len(records)), 4),
         # Valid-completed rates (excludes API_ERROR & TRUNCATED from denominator)
         "buggy_catch_per_completed_sample": round(n_catch_samples / max(1, len(buggy_completed_samples)), 4) if buggy_completed_samples else None,
         "buggy_catch_in_any_of_k_completed_prompts": round(n_catch_any / max(1, len(buggy_completed_prompts)), 4) if buggy_completed_prompts else None,
@@ -952,7 +965,10 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
 
     is_mac = platform.system().lower() == "darwin"
     allow_linux_py_only = bool(getattr(args, "allow_python_only_netblock_on_linux", False))
-    prov = EnvProvisioner(python_bin=DEFAULT_HALO_PYTHON)
+    prov = EnvProvisioner(
+        python_bin=DEFAULT_HALO_PYTHON,
+        extra_pythonpath=tuple(getattr(args, "extra_pythonpath", None) or ()),
+    )
     cs = prov.cold_start_check(
         require_os_network_block=(is_mac or not allow_linux_py_only),
         require_os_write_deny=is_mac,
@@ -960,7 +976,8 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
     if not cs.get("ok"):
         raise RuntimeError(f"Cold-start sandbox isolation check FAILED: {cs}")
 
-    dev = json.loads(DEV_PAIRS_PATH.read_text())
+    dev_path = Path(getattr(args, "dev_pairs_path", None) or DEV_PAIRS_PATH)
+    dev = json.loads(dev_path.read_text())
     items = list(dev["gate0b_slice"])
     if args.buggy_only:
         items = [x for x in items if not x["candidate_is_clean"]]
@@ -1074,6 +1091,7 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             prompt_tokens_est=est_toks,
             pricing_override=pricing_override,
             provider_quantizations=getattr(args, "provider_quantizations", None),
+            timeout_sec=int(getattr(args, "timeout_sec", 180) or 180),
         )
 
     def _extract_call_costs(resp: dict[str, Any], divisor: int = 1) -> tuple[float, float, bool]:
@@ -1267,6 +1285,7 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             "has_unresolved_cost": any_unres,
             "cost_usd": known_cost if not any_unres else None,
             "initial_response": initial_resp.get("content", ""),
+            "reasoning_content": initial_resp.get("reasoning_content", ""),
             "response": raw_final,
         })
 
@@ -1424,9 +1443,12 @@ def main() -> None:
     ap.add_argument("--base-url", default="https://openrouter.ai/api/v1")
     ap.add_argument("--api-key-env", default="HALO_OPENROUTER_API_KEY")
     ap.add_argument("--max-spend-usd", type=float, default=None)
+    ap.add_argument("--dev-pairs-path", type=Path, default=DEV_PAIRS_PATH, help="Path to dev_gate0b_paired_diffs.json")
     ap.add_argument("--ledger-path", type=Path, default=DEFAULT_RUNTIME_DIR / "gate0b_spend_ledger.jsonl")
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_RUNTIME_DIR / "gate0b_runs")
     ap.add_argument("--provider-quantizations", nargs="+", default=None, help="OpenRouter provider quantization allowlist (e.g. bf16 fp8)")
+    ap.add_argument("--extra-pythonpath", nargs="+", default=None, help="Extra PYTHONPATH dirs (e.g. pinned wheel dirs) passed to EnvProvisioner")
+    ap.add_argument("--timeout-sec", type=int, default=180, help="HTTP request timeout in seconds per API call")
     ap.add_argument("--k", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--max-tokens", type=int, default=4096)
@@ -1447,7 +1469,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.mode == "dry-run":
-        res = dry_run_pack_verification(args.arms, token_budget=args.token_budget)
+        res = dry_run_pack_verification(args.arms, token_budget=args.token_budget, dev_pairs_path=args.dev_pairs_path)
         out = SCRATCH_DIR / "gate0b_dryrun_pack_audit.json"
         out.write_text(json.dumps(res, indent=2))
         print(json.dumps(res, indent=2))

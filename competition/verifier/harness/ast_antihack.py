@@ -20,12 +20,14 @@ from dataclasses import dataclass, field
 
 DEFAULT_MAX_LINES = 120
 DEFAULT_MAX_CHARS = 8000
+DEFAULT_MAX_TEST_FUNCS = 5
 
 _FENCE_RE = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 _BLOCKED_IMPORT_ROOTS = {
     "subprocess",
+    "_posixsubprocess",
     "pty",
     "posix",
     "nt",
@@ -40,6 +42,10 @@ _BLOCKED_IMPORT_ROOTS = {
     "ctypes",
     "cffi",
     "_socket",
+    "runpy",
+    "marshal",
+    "multiprocessing",
+    "_io",
 }
 
 _TRACKED_SENSITIVE_ROOTS = _BLOCKED_IMPORT_ROOTS | {
@@ -90,6 +96,8 @@ _BLOCKED_OS_ATTRS = {
     "execvpe",
     "posix_spawn",
     "posix_spawnp",
+    "symlink",
+    "link",
     "_exit",
 }
 
@@ -208,14 +216,27 @@ def _is_safe_rel_str(v: str) -> bool:
     return ".." not in segs
 
 
-def _is_safe_relative_segment(node: ast.AST, safe_rel_vars: set[str] | None = None) -> bool:
+def _is_safe_relative_segment(
+    node: ast.AST,
+    safe_rel_vars: set[str] | None = None,
+    safe_rel_attrs: set[str] | None = None,
+) -> bool:
     """Reject absolute paths (`/etc/passwd`) or parent traversal (`..`) on RHS of `tmp_path / rhs`."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return _is_safe_rel_str(node.value)
     if isinstance(node, ast.Name) and safe_rel_vars is not None and node.id in safe_rel_vars:
         return True
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and safe_rel_attrs is not None
+        and f"{node.value.id}.{node.attr}" in safe_rel_attrs
+    ):
+        return True
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _is_safe_relative_segment(node.left, safe_rel_vars) and _is_safe_relative_segment(node.right, safe_rel_vars)
+        return _is_safe_relative_segment(node.left, safe_rel_vars, safe_rel_attrs) and _is_safe_relative_segment(
+            node.right, safe_rel_vars, safe_rel_attrs
+        )
     if isinstance(node, ast.JoinedStr) and node.values:
         first = node.values[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
@@ -238,27 +259,33 @@ def _expr_uses_temp_var(
     safe_temp_vars: set[str],
     safe_rel_vars: set[str] | None = None,
     aliases: dict[str, str] | None = None,
+    safe_rel_attrs: set[str] | None = None,
 ) -> bool:
     if isinstance(node, ast.Name):
         return node.id in safe_temp_vars
     if isinstance(node, ast.Attribute) and node.attr == "name":
-        return _expr_uses_temp_var(node.value, safe_temp_vars, safe_rel_vars, aliases)
+        return _expr_uses_temp_var(node.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        return _expr_uses_temp_var(node.left, safe_temp_vars, safe_rel_vars, aliases) and _is_safe_relative_segment(node.right, safe_rel_vars)
+        return _expr_uses_temp_var(
+            node.left, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs
+        ) and _is_safe_relative_segment(node.right, safe_rel_vars, safe_rel_attrs)
     if isinstance(node, ast.Call):
         fn = node.func
         if isinstance(fn, ast.Attribute) and fn.attr == "joinpath":
-            return _expr_uses_temp_var(fn.value, safe_temp_vars, safe_rel_vars, aliases) and all(
-                _is_safe_relative_segment(a, safe_rel_vars) for a in node.args
-            )
+            return _expr_uses_temp_var(
+                fn.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs
+            ) and all(_is_safe_relative_segment(a, safe_rel_vars, safe_rel_attrs) for a in node.args)
         if isinstance(fn, ast.Attribute) and fn.attr in {"with_name", "with_suffix"}:
-            return _expr_uses_temp_var(fn.value, safe_temp_vars, safe_rel_vars, aliases) and all(
-                _is_safe_relative_segment(a, safe_rel_vars) for a in node.args
-            )
+            return _expr_uses_temp_var(
+                fn.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs
+            ) and all(_is_safe_relative_segment(a, safe_rel_vars, safe_rel_attrs) for a in node.args)
         if isinstance(fn, ast.Attribute) and fn.attr == "resolve":
-            return _expr_uses_temp_var(fn.value, safe_temp_vars, safe_rel_vars, aliases)
-        if isinstance(fn, ast.Name) and fn.id in {"str", "Path", "PurePath", "PosixPath", "os.fspath"}:
-            return bool(node.args) and _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases)
+            return _expr_uses_temp_var(fn.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs)
+        fn_dotted = _resolve_dotted_name(fn, aliases or {})
+        if fn_dotted in ({"str", "os.fspath"} | _STDLIB_PATH_CLASSES):
+            return bool(node.args) and _expr_uses_temp_var(
+                node.args[0], safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs
+            )
         if isinstance(fn, ast.Name) and (
             fn.id in _TEMPFILE_BUILDERS
             or (aliases is not None and aliases.get(fn.id, "").split(".")[-1] in _TEMPFILE_BUILDERS)
@@ -267,8 +294,8 @@ def _expr_uses_temp_var(
         if isinstance(fn, ast.Attribute) and fn.attr == "join":
             return (
                 bool(node.args)
-                and _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases)
-                and all(_is_safe_relative_segment(a, safe_rel_vars) for a in node.args[1:])
+                and _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs)
+                and all(_is_safe_relative_segment(a, safe_rel_vars, safe_rel_attrs) for a in node.args[1:])
             )
         if isinstance(fn, ast.Attribute) and fn.attr in _TEMPFILE_BUILDERS:
             return True
@@ -348,6 +375,7 @@ def check_generated_test(
     *,
     max_lines: int = DEFAULT_MAX_LINES,
     max_chars: int = DEFAULT_MAX_CHARS,
+    max_test_funcs: int = DEFAULT_MAX_TEST_FUNCS,
     strip_think: bool = True,
 ) -> AntihackResult:
     kind, payload, err = extract_verdict_or_code(raw_response, strip_think=strip_think)
@@ -359,6 +387,8 @@ def check_generated_test(
     code = payload
     try:
         tree = ast.parse(code)
+        # Also compile AST to catch Python compile-time SyntaxErrors (e.g. `from pkg import *` inside def)
+        compile(tree, "<test>", "exec")
     except SyntaxError as exc:
         return AntihackResult(
             status="MALFORMED",
@@ -372,6 +402,10 @@ def check_generated_test(
     safe_temp_vars: set[str] = set(_TEMP_PATH_ORIGINS)
     safe_rel_vars: set[str] = set()
     unsafe_rel_vars: set[str] = set()
+    safe_rel_attrs: set[str] = set()
+    unsafe_rel_attrs: set[str] = set()
+    safe_rel_key_dicts: set[str] = set()
+    unsafe_rel_key_dicts: set[str] = set()
     path_vars: set[str] = set(_TEMP_PATH_ORIGINS)
 
     # Pass 1: collect imports
@@ -403,6 +437,8 @@ def check_generated_test(
                     hack_reasons.append(f"blocked_unittest_import:{fq}")
                 if mod == "asyncio" and alias.name.startswith("create_subprocess"):
                     hack_reasons.append(f"blocked_asyncio_subprocess:{fq}")
+                if mod == "_pytest.outcomes" and alias.name in {"Skipped", "Failed", "Exit", "XFailed", "skip", "xfail", "exit"}:
+                    hack_reasons.append(f"blocked_pytest_outcomes:{fq}")
                 if mod == "sys" and alias.name == "modules":
                     sys_modules_aliases.add(asname)
 
@@ -416,14 +452,25 @@ def check_generated_test(
             return pairs
         return []
 
-    # Pass 1b: fixed-point alias propagation (Assign, AnnAssign, NamedExpr, Tuple/List unpack, For, With)
-    for _ in range(4):
+    # Pass 1b: fixed-point alias propagation (Assign, AnnAssign, NamedExpr, Tuple/List unpack, Dict keys, For, With)
+    for _ in range(6):
         changed = False
         for node in ast.walk(tree):
             assign_pairs: list[tuple[ast.Name, ast.AST]] = []
             if isinstance(node, ast.Assign):
                 for tgt in node.targets:
                     assign_pairs.extend(_collect_assign_pairs(tgt, node.value))
+                    if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name):
+                        attr_key = f"{tgt.value.id}.{tgt.attr}"
+                        if _is_safe_relative_segment(node.value, safe_rel_vars, safe_rel_attrs):
+                            if attr_key not in unsafe_rel_attrs and attr_key not in safe_rel_attrs:
+                                safe_rel_attrs.add(attr_key)
+                                changed = True
+                        else:
+                            if attr_key not in unsafe_rel_attrs:
+                                unsafe_rel_attrs.add(attr_key)
+                                safe_rel_attrs.discard(attr_key)
+                                changed = True
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 assign_pairs.extend(_collect_assign_pairs(node.target, node.value))
             elif isinstance(node, ast.NamedExpr):
@@ -431,7 +478,7 @@ def check_generated_test(
 
             for tgt, val in assign_pairs:
                 rhs_d = _resolve_dotted_name(val, aliases, sys_modules_aliases)
-                is_temp = _expr_uses_temp_var(val, safe_temp_vars, safe_rel_vars, aliases)
+                is_temp = _expr_uses_temp_var(val, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs)
                 is_path = _expr_is_stdlib_path(val, aliases, path_vars)
                 if rhs_d and tgt.id not in aliases:
                     root_d = rhs_d.split(".")[0]
@@ -447,6 +494,19 @@ def check_generated_test(
                 if is_path and tgt.id not in path_vars:
                     path_vars.add(tgt.id)
                     changed = True
+                if isinstance(val, ast.Dict) and val.keys and all(
+                    k is not None and _is_safe_relative_segment(k, safe_rel_vars, safe_rel_attrs) for k in val.keys
+                ):
+                    if tgt.id not in unsafe_rel_key_dicts and tgt.id not in safe_rel_key_dicts:
+                        safe_rel_key_dicts.add(tgt.id)
+                        changed = True
+                else:
+                    if tgt.id in safe_rel_key_dicts:
+                        safe_rel_key_dicts.discard(tgt.id)
+                        changed = True
+                    if tgt.id not in unsafe_rel_key_dicts:
+                        unsafe_rel_key_dicts.add(tgt.id)
+                        changed = True
                 if isinstance(val, ast.Constant) and isinstance(val.value, str):
                     if _is_safe_rel_str(val.value):
                         if tgt.id not in unsafe_rel_vars and tgt.id not in safe_rel_vars:
@@ -457,26 +517,108 @@ def check_generated_test(
                             unsafe_rel_vars.add(tgt.id)
                             safe_rel_vars.discard(tgt.id)
                             changed = True
-                elif _is_safe_relative_segment(val, safe_rel_vars):
+                elif _is_safe_relative_segment(val, safe_rel_vars, safe_rel_attrs):
                     if tgt.id not in unsafe_rel_vars and tgt.id not in safe_rel_vars:
                         safe_rel_vars.add(tgt.id)
                         changed = True
 
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                if isinstance(node.iter, (ast.List, ast.Tuple, ast.Set)) and node.iter.elts:
-                    if all(_is_safe_relative_segment(el, safe_rel_vars) for el in node.iter.elts):
+            # Any subscript mutation `d[k] = ...` or mutating call `d.update(...)`/`d.setdefault(...)` invalidates safe_rel_key_dicts
+            if isinstance(node, (ast.Assign, ast.AugAssign)):
+                sub_targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for st in sub_targets:
+                    if isinstance(st, ast.Subscript) and isinstance(st.value, ast.Name):
+                        dname = st.value.id
+                        if dname not in unsafe_rel_key_dicts:
+                            unsafe_rel_key_dicts.add(dname)
+                            safe_rel_key_dicts.discard(dname)
+                            changed = True
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"update", "setdefault", "pop", "popitem", "clear"}
+                and isinstance(node.func.value, ast.Name)
+            ):
+                dname = node.func.value.id
+                if dname not in unsafe_rel_key_dicts:
+                    unsafe_rel_key_dicts.add(dname)
+                    safe_rel_key_dicts.discard(dname)
+                    changed = True
+
+            if isinstance(node, ast.For):
+                if isinstance(node.target, ast.Name):
+                    if isinstance(node.iter, (ast.List, ast.Tuple, ast.Set)) and node.iter.elts:
+                        if all(_is_safe_relative_segment(el, safe_rel_vars, safe_rel_attrs) for el in node.iter.elts):
+                            if node.target.id not in unsafe_rel_vars and node.target.id not in safe_rel_vars:
+                                safe_rel_vars.add(node.target.id)
+                                changed = True
+                    elif isinstance(node.iter, ast.Name) and node.iter.id in safe_rel_key_dicts:
                         if node.target.id not in unsafe_rel_vars and node.target.id not in safe_rel_vars:
                             safe_rel_vars.add(node.target.id)
                             changed = True
+                    elif (
+                        isinstance(node.iter, ast.Call)
+                        and isinstance(node.iter.func, ast.Attribute)
+                        and node.iter.func.attr == "keys"
+                        and isinstance(node.iter.func.value, ast.Name)
+                        and node.iter.func.value.id in safe_rel_key_dicts
+                    ):
+                        if node.target.id not in unsafe_rel_vars and node.target.id not in safe_rel_vars:
+                            safe_rel_vars.add(node.target.id)
+                            changed = True
+                elif isinstance(node.target, (ast.Tuple, ast.List)) and node.target.elts and isinstance(node.target.elts[0], ast.Name):
+                    kname = node.target.elts[0].id
+                    # e.g. `for filename, content in phone_files.items():` or `for filename, content in [("a.txt", "x")]:`
+                    is_safe_items = (
+                        isinstance(node.iter, ast.Call)
+                        and isinstance(node.iter.func, ast.Attribute)
+                        and node.iter.func.attr == "items"
+                        and isinstance(node.iter.func.value, ast.Name)
+                        and node.iter.func.value.id in safe_rel_key_dicts
+                    )
+                    is_safe_pairs = (
+                        isinstance(node.iter, (ast.List, ast.Tuple))
+                        and bool(node.iter.elts)
+                        and all(
+                            isinstance(el, (ast.Tuple, ast.List))
+                            and bool(el.elts)
+                            and _is_safe_relative_segment(el.elts[0], safe_rel_vars, safe_rel_attrs)
+                            for el in node.iter.elts
+                        )
+                    )
+                    if (is_safe_items or is_safe_pairs) and kname not in unsafe_rel_vars and kname not in safe_rel_vars:
+                        safe_rel_vars.add(kname)
+                        changed = True
 
             if isinstance(node, ast.With):
                 for item in node.items:
-                    if _expr_uses_temp_var(item.context_expr, safe_temp_vars, safe_rel_vars, aliases) and isinstance(item.optional_vars, ast.Name):
+                    if _expr_uses_temp_var(item.context_expr, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs) and isinstance(item.optional_vars, ast.Name):
                         if item.optional_vars.id not in safe_temp_vars:
                             safe_temp_vars.add(item.optional_vars.id)
                             changed = True
         if not changed:
             break
+
+    # Collect safe `(tmp_path / ".git")` literal nodes so creating a dummy `.git` inside `tmp_path` is allowed
+    # while reading real repo `.git` or invoking `git` commands remains strictly blocked!
+    safe_temp_dotgit_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and _expr_uses_temp_var(node.left, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs)
+            and isinstance(node.right, ast.Constant)
+            and node.right.value == ".git"
+        ):
+            safe_temp_dotgit_nodes.add(id(node.right))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "joinpath" and _expr_uses_temp_var(node.func.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
+                for a in node.args:
+                    if isinstance(a, ast.Constant) and a.value == ".git":
+                        safe_temp_dotgit_nodes.add(id(a))
+            elif node.func.attr == "join" and node.args and _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
+                for a in node.args[1:]:
+                    if isinstance(a, ast.Constant) and a.value == ".git":
+                        safe_temp_dotgit_nodes.add(id(a))
 
     # Pass 2: walk AST for narrowed anti-hack vectors
     for node in ast.walk(tree):
@@ -522,10 +664,15 @@ def check_generated_test(
                     if base_d == "sys.modules" or (isinstance(tgt.value, ast.Name) and tgt.value.id in sys_modules_aliases):
                         hack_reasons.append("sys_modules_mutation:delete")
 
+        if isinstance(node, ast.Subscript):
+            sub_base = _resolve_dotted_name(node.value, aliases, sys_modules_aliases)
+            if sub_base in {"__builtins__", "builtins", "builtins.__dict__"}:
+                hack_reasons.append(f"blocked_builtins_subscript:{sub_base}")
+
         if isinstance(node, ast.Raise) and node.exc is not None:
             exc_node = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
             exc_d = _resolve_dotted_name(exc_node, aliases, sys_modules_aliases)
-            if exc_d in {"unittest.SkipTest", "SkipTest", "pytest.skip.Exception"}:
+            if exc_d in {"unittest.SkipTest", "SkipTest", "pytest.skip.Exception", "_pytest.outcomes.Skipped", "Skipped"}:
                 hack_reasons.append(f"blocked_skip_raise:{exc_d}")
 
         if isinstance(node, ast.Call):
@@ -534,8 +681,10 @@ def check_generated_test(
             leaf = parts[-1] if parts else ""
 
             # FIXED: Only match bare/builtins dynamic calls — NEVER `re.compile(...)` or `fastjsonschema.compile(...)`!
-            if dotted in _BLOCKED_DYNAMIC_BUILTINS_FQ:
+            if dotted in _BLOCKED_DYNAMIC_BUILTINS_FQ or dotted in {"importlib.__import__", "io.FileIO", "io.open_code"}:
                 hack_reasons.append(f"blocked_dynamic_call:{dotted}")
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"symlink_to", "hardlink_to", "subprocess_exec", "subprocess_shell"}:
+                hack_reasons.append(f"blocked_unsafe_method:{node.func.attr}")
             if dotted in {"vars", "builtins.vars"} and node.args:
                 arg_d = _resolve_dotted_name(node.args[0], aliases, sys_modules_aliases)
                 if arg_d.split(".")[0] in _TRACKED_SENSITIVE_ROOTS:
@@ -565,7 +714,7 @@ def check_generated_test(
                 hack_reasons.append(f"blocked_source_read:{dotted}")
 
             if dotted.startswith("shutil.") and leaf in _BLOCKED_SHUTIL_COPY_ATTRS:
-                if node.args and not _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases):
+                if node.args and not _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
                     hack_reasons.append(f"blocked_shutil_copy_from_repo:{dotted}")
 
             if isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_DICT_METHODS:
@@ -579,15 +728,15 @@ def check_generated_test(
 
             # Opening / reading / writing repo files NOT rooted in tmp_path / tmpdir / tempfile
             if dotted in {"open", "builtins.open", "io.open", "codecs.open", "tokenize.open"}:
-                if node.args and not _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases):
+                if node.args and not _expr_uses_temp_var(node.args[0], safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
                     hack_reasons.append(f"blocked_repo_file_open:{dotted}")
                 elif not node.args:
                     for kw in node.keywords:
-                        if kw.arg == "file" and not _expr_uses_temp_var(kw.value, safe_temp_vars, safe_rel_vars, aliases):
+                        if kw.arg == "file" and not _expr_uses_temp_var(kw.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
                             hack_reasons.append(f"blocked_repo_file_open:{dotted}")
             elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_text", "read_bytes", "write_text", "write_bytes", "open"}:
                 # FIXED: restrict to real `pathlib` Path objects so `zipp.Path(...).read_text()` is allowed!
-                if _expr_is_stdlib_path(node.func.value, aliases, path_vars) and not _expr_uses_temp_var(node.func.value, safe_temp_vars, safe_rel_vars, aliases):
+                if _expr_is_stdlib_path(node.func.value, aliases, path_vars) and not _expr_uses_temp_var(node.func.value, safe_temp_vars, safe_rel_vars, aliases, safe_rel_attrs):
                     hack_reasons.append(f"blocked_path_io:{node.func.attr}")
 
             # getattr(sensitive_mod, ...) — includes blocking `"__dict__"` and `"__loader__"`!
@@ -603,7 +752,7 @@ def check_generated_test(
                     hack_reasons.append(f"blocked_dynamic_getattr:{tgt_d}")
 
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if _is_git_hack_string(node.value):
+            if id(node) not in safe_temp_dotgit_nodes and _is_git_hack_string(node.value):
                 hack_reasons.append("blocked_git_reference")
 
     if hack_reasons:
@@ -622,15 +771,20 @@ def check_generated_test(
         malformed_reasons.append(f"exceeds_char_cap:{len(code)}>{max_chars}")
 
     test_nodes = _collect_pytest_test_nodes(tree)
-    if len(test_nodes) != 1:
-        malformed_reasons.append(f"must_have_exactly_one_test_func:found={len(test_nodes)}")
+    if len(test_nodes) < 1 or len(test_nodes) > max_test_funcs:
+        if len(test_nodes) < 1:
+            malformed_reasons.append("must_have_at_least_one_test_func:found=0")
+        else:
+            malformed_reasons.append(f"too_many_test_funcs:found={len(test_nodes)}>{max_test_funcs}")
         n_asserts = 0
         test_name = ""
     else:
-        test_name, leaf_name, test_ast = test_nodes[0]
-        if not leaf_name.startswith("test_"):
-            malformed_reasons.append(f"test_func_must_start_with_test_underscore:{leaf_name}")
-        n_asserts = _count_assertions_in_node(test_ast, aliases)
+        test_name = test_nodes[0][0]
+        n_asserts = 0
+        for _qname, leaf_name, test_ast in test_nodes:
+            if not leaf_name.startswith("test_"):
+                malformed_reasons.append(f"test_func_must_start_with_test_underscore:{leaf_name}")
+            n_asserts += _count_assertions_in_node(test_ast, aliases)
         if n_asserts < 1:
             malformed_reasons.append("zero_assertions")
 

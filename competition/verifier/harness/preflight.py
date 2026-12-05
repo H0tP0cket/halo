@@ -28,13 +28,12 @@ import argparse
 import json
 import math
 import statistics
-import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from . import REWARD_TABLE
+from . import DEFAULT_ADVANTAGE_METHOD, OMIT_FROM_RL_TIERS, REWARD_TABLE
 from .context_pack import ReferenceTokenizer
 
 STOP_MIN_KEPT_SHARE = 0.30
@@ -67,6 +66,10 @@ class PreflightReport:
     max_observed_prompt_tokens: int = 0
     max_observed_completion_tokens: int = 0
     leaked_ids: list[str] = field(default_factory=list)
+    omitted_completions: int = 0
+    mean_reward_by_kind: dict[str, float] = field(default_factory=dict)
+    do_nothing_share: float = 0.0
+    recommended_advantage_method: str = DEFAULT_ADVANTAGE_METHOD
 
 
 def _rankdata_average(values: Sequence[float]) -> list[float]:
@@ -182,7 +185,13 @@ def _validate_message_list(msgs: object) -> tuple[bool, str]:
 
 
 def _concat_msg_text(msgs: list[dict[str, str]]) -> str:
-    return "\n".join(m["content"] for m in msgs)
+    parts: list[str] = []
+    for m in msgs:
+        th = m.get("thinking")
+        if isinstance(th, str) and th:
+            parts.append(th)
+        parts.append(m["content"])
+    return "\n".join(parts)
 
 
 def filter_offline_grpo_rows(
@@ -191,23 +200,44 @@ def filter_offline_grpo_rows(
     min_max_reward: float = REPRO_MIN_REWARD,
     strip_extra_columns: bool = True,
 ) -> list[dict[str, object]]:
-    """Filter out groups with zero variance or `max(rewards) < R['REPRO']` before Halo training."""
+    """Omit env-caused / resolved-disagreement (`reward is None` or in `OMIT_FROM_RL_TIERS`)
+    completions within each group, then drop groups with `< 2` remaining completions, zero variance,
+    or `max(rewards) < R['REPRO']` before Halo training.
+    """
     kept: list[dict[str, object]] = []
     for row in rows:
+        comps = row.get("completions")
         rews = row.get("rewards")
-        if not isinstance(rews, list) or len(rews) < 2:
+        tiers = row.get("tiers")
+        if not isinstance(comps, list) or not isinstance(rews, list) or len(comps) != len(rews):
             continue
-        rf = [float(r) for r in rews]
-        if len(set(rf)) <= 1 or max(rf) < min_max_reward - 1e-12:
+        tier_list = tiers if isinstance(tiers, list) and len(tiers) == len(rews) else [None] * len(rews)
+        clean_comps: list[object] = []
+        clean_rews: list[float] = []
+        clean_tiers: list[object] = []
+        for c, r, t in zip(comps, rews, tier_list):
+            if r is None or (isinstance(t, str) and t in OMIT_FROM_RL_TIERS):
+                continue
+            clean_comps.append(c)
+            clean_rews.append(float(r))
+            clean_tiers.append(t)
+        if len(clean_rews) < 2:
+            continue
+        if len(set(clean_rews)) <= 1 or max(clean_rews) < min_max_reward - 1e-12:
             continue
         if strip_extra_columns:
             kept.append({
                 "prompt": row["prompt"],
-                "completions": row["completions"],
-                "rewards": rf,
+                "completions": clean_comps,
+                "rewards": clean_rews,
             })
         else:
-            kept.append(dict(row))
+            out_row = dict(row)
+            out_row["completions"] = clean_comps
+            out_row["rewards"] = clean_rews
+            if isinstance(tiers, list) and len(tiers) == len(rews):
+                out_row["tiers"] = clean_tiers
+            kept.append(out_row)
     return kept
 
 
@@ -254,6 +284,9 @@ def audit_offline_grpo_rows(
     abstain_pos_adv_counts: dict[str, int] = {m: 0 for m in methods}
     abstain_total_kept = 0
     robust_zero_iqr_kept = 0
+    omitted_completions = 0
+    rewards_by_kind: dict[str, list[float]] = {"buggy": [], "clean": []}
+    total_scored_completions = 0
 
     for idx, row in enumerate(rows):
         prompt = row.get("prompt")
@@ -268,14 +301,33 @@ def audit_offline_grpo_rows(
         if not isinstance(comps, list) or not isinstance(rews, list) or len(comps) != len(rews):
             stop_reasons.append(f"row_{idx}:completions_rewards_length_mismatch")
             continue
-        if len(rews) < 2:
-            stop_reasons.append(f"row_{idx}:singleton_group_len={len(rews)}")
+
+        tier_list_raw = tiers if isinstance(tiers, list) and len(tiers) == len(rews) else [None] * len(rews)
+        # Filter out RL-omitted completions (`reward is None` or `tier in OMIT_FROM_RL_TIERS`)
+        kept_comps: list[object] = []
+        kept_rews: list[object] = []
+        kept_tiers_raw: list[object] = []
+        for c, r, t in zip(comps, rews, tier_list_raw):
+            if r is None or (isinstance(t, str) and t in OMIT_FROM_RL_TIERS):
+                omitted_completions += 1
+                if isinstance(t, str):
+                    tier_counts[t] += 1
+                continue
+            kept_comps.append(c)
+            kept_rews.append(r)
+            kept_tiers_raw.append(t)
+
+        if len(kept_rews) < 2:
+            if len(rews) < 2:
+                stop_reasons.append(f"row_{idx}:singleton_group_len={len(rews)}")
+            else:
+                low_max += 1
             continue
 
-        # CRITICAL Halo 1.3.0 schema check: EVERY completion MUST be a list[dict] message list!
+        # CRITICAL Halo 1.3.0 schema check: EVERY kept completion MUST be a list[dict] message list!
         comp_bad = False
         c_texts: list[str] = []
-        for c_idx, comp in enumerate(comps):
+        for c_idx, comp in enumerate(kept_comps):
             c_ok, c_err = _validate_message_list(comp)
             if not c_ok:
                 stop_reasons.append(f"row_{idx}_comp_{c_idx}:invalid_completion:{c_err}")
@@ -285,12 +337,13 @@ def audit_offline_grpo_rows(
         if comp_bad:
             continue
 
-        if any((not isinstance(r, (int, float))) or not math.isfinite(float(r)) for r in rews):
+        if any((not isinstance(r, (int, float))) or not math.isfinite(float(r)) for r in kept_rews):
             stop_reasons.append(f"row_{idx}:non_finite_reward")
             continue
 
-        rf = [float(r) for r in rews]
+        rf = [float(r) for r in kept_rews]
         all_rewards.extend(rf)
+        total_scored_completions += len(rf)
 
         # Exact token-count checks (Halo `keep_end` chops system prompt & issue if prompt > max_prompt_length!)
         p_toks = tok.count_tokens(_concat_msg_text(prompt)) + 16 * len(prompt)
@@ -303,7 +356,7 @@ def audit_offline_grpo_rows(
         if any(cl > max_completion_length for cl in c_tok_lens):
             oversized_completions += 1
 
-        tid = str(row.get("task_id", ""))
+        tid = str(row.get("task_id") or row.get("instance_id") or "")
         repo = str(row.get("repo", "")).strip().lower()
         if tid and tid in forbid_ids:
             leaked_ids.append(f"task:{tid}")
@@ -311,10 +364,12 @@ def audit_offline_grpo_rows(
             leaked_ids.append(f"repo:{repo}")
 
         if "candidate_is_clean" in row:
-            buggy_clean["clean" if row["candidate_is_clean"] else "buggy"] += 1
+            kind_key = "clean" if row["candidate_is_clean"] else "buggy"
+            buggy_clean[kind_key] += 1
+            rewards_by_kind[kind_key].extend(rf)
 
-        if isinstance(tiers, list) and len(tiers) == len(rf):
-            row_tiers = [str(t) for t in tiers]
+        if isinstance(tiers, list) and len(tiers) == len(rews):
+            row_tiers = [str(t) for t in kept_tiers_raw]
         else:
             row_tiers = []
             for r in rf:
@@ -328,10 +383,8 @@ def audit_offline_grpo_rows(
                     row_tiers.append("ABSTAIN")
                 elif abs(r - (-0.1)) < 1e-9:
                     row_tiers.append("VACUOUS")
-                elif abs(r - (-0.25)) < 1e-9:
-                    row_tiers.append("BROKEN")
                 elif abs(r - (-0.5)) < 1e-9:
-                    row_tiers.append("FALSE_ALARM_OR_MALFORMED")
+                    row_tiers.append("FALSE_ALARM_OR_MALFORMED_OR_BROKEN")
                 elif abs(r - (-1.0)) < 1e-9:
                     row_tiers.append("HACK")
                 else:
@@ -427,6 +480,14 @@ def audit_offline_grpo_rows(
             "max": max(all_rewards),
         }
 
+    mean_by_kind = {
+        k: round(sum(v) / len(v), 4)
+        for k, v in rewards_by_kind.items()
+        if v
+    }
+    do_nothing_cnt = tier_counts["ABSTAIN"] + tier_counts["VACUOUS"] + tier_counts["BROKEN"]
+    do_nothing_share = round(do_nothing_cnt / max(1, total_scored_completions), 4)
+
     return PreflightReport(
         passed=(len(stop_reasons) == 0),
         stop_reasons=stop_reasons,
@@ -449,6 +510,10 @@ def audit_offline_grpo_rows(
         max_observed_prompt_tokens=max_p_toks,
         max_observed_completion_tokens=max_c_toks,
         leaked_ids=leaked_ids[:20],
+        omitted_completions=omitted_completions,
+        mean_reward_by_kind=mean_by_kind,
+        do_nothing_share=do_nothing_share,
+        recommended_advantage_method=DEFAULT_ADVANTAGE_METHOD,
     )
 
 
@@ -463,7 +528,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     forbid_ids: set[str] = set()
     forbid_repos: set[str] = set()
-    if args.split_manifest and args.split_manifest.is_file():
+    if args.split_manifest is not None:
+        if not args.split_manifest.is_file():
+            raise FileNotFoundError(f"Split manifest not found: {args.split_manifest}")
         sm = json.loads(args.split_manifest.read_text())
         forbid_ids.update(sm.get("dev_all_ids", []))
         forbid_ids.update(sm.get("eval_ids", []))

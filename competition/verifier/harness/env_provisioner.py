@@ -16,7 +16,6 @@ Hardened against ALL Audit #1 & #1b sandbox, mtime, JUnit-plugin, and patch-inte
 from __future__ import annotations
 
 import ast
-import errno
 import fcntl
 import hashlib
 import os

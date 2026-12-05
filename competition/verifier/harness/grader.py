@@ -91,7 +91,7 @@ class GradeResult:
     task_id: str
     mode: str
     tier: str
-    reward: float
+    reward: float | None
     kill_rate: float = 0.0
     test_sha256: str = ""
     antihack: AntihackResult | None = None
@@ -229,6 +229,53 @@ def _extract_import_error_root(text: str, explicit_module: str = "") -> str:
     if m2:
         return m2.group(1).split(".")[0]
     return ""
+
+
+def _collect_repo_imported_roots(workdir: Path) -> set[str]:
+    """Collect top-level module names imported anywhere inside repo `.py` source files."""
+    roots: set[str] = set()
+    imp_re = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
+    for p in workdir.rglob("*.py"):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        if p.name.startswith("test_verifier_"):
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in imp_re.finditer(txt):
+            roots.add(m.group(1))
+    return roots
+
+
+def _is_env_caused_error(
+    res: RunResult,
+    *,
+    repo_workdir: Path,
+    repo_pkgs: set[str],
+    repo_imported_roots: set[str] | None = None,
+) -> bool:
+    """Distinguish environment-caused errors (missing third-party repo deps, timeouts, flaky runs)
+    from model-caused errors (hallucinated imports, wrong in-repo symbols/submodules, syntax errors).
+    """
+    reason = res.reason or ""
+    if reason.startswith(("timeout:", "timeout>", "flaky:", "no_junit_xml:", "malformed_junit_xml:", "pytest_error_rc=")):
+        return True
+    if reason.startswith("import_error:"):
+        tb = res.traceback_excerpt or ""
+        m_no = _NO_MODULE_RE.search(tb)
+        if m_no:
+            mod_root = m_no.group(1).split(".")[0]
+            if mod_root in repo_pkgs:
+                return False  # Model guessed a nonexistent submodule inside the repo (e.g. imageio.v3)
+            imported = repo_imported_roots if repo_imported_roots is not None else _collect_repo_imported_roots(repo_workdir)
+            if mod_root in imported:
+                return True  # Missing third-party library genuinely imported by the repo (e.g. boto3, PIL, iso639)
+            return False  # Model hallucinated an unrelated package name
+        # `cannot import name X from Y` or other ImportError -> model guessed wrong symbol
+        return False
+    return False
 
 
 def _read_testcase_props(tc: ET.Element) -> dict[str, str]:
@@ -642,14 +689,31 @@ class VerifierGrader:
                 execs += 1
             return r
 
+        repo_pkgs = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(env.base.workdir)
+        _repo_imp_cache: set[str] | None = None
+
+        def _broken_tier_and_reward(err_res: RunResult) -> tuple[str, float | None]:
+            nonlocal _repo_imp_cache
+            if _repo_imp_cache is None:
+                _repo_imp_cache = _collect_repo_imported_roots(env.gold.workdir)
+            if _is_env_caused_error(
+                err_res,
+                repo_workdir=env.gold.workdir,
+                repo_pkgs=repo_pkgs,
+                repo_imported_roots=_repo_imp_cache,
+            ):
+                return "ENV_BROKEN", None
+            return "BROKEN", REWARD_TABLE["BROKEN"]
+
         # 1. GOLD FIRST + SHORT-CIRCUIT
         gold_res = _exec(env.gold)
         if gold_res.outcome == O.ERROR:
+            b_tier, b_rew = _broken_tier_and_reward(gold_res)
             return GradeResult(
                 task_id=env.task_id,
                 mode=mode,
-                tier="BROKEN",
-                reward=REWARD_TABLE["BROKEN"],
+                tier=b_tier,
+                reward=b_rew,
                 test_sha256=test_sha,
                 antihack=ah,
                 gold=gold_res,
@@ -677,6 +741,21 @@ class VerifierGrader:
             for pvar in env.pool:
                 pr = _exec(pvar)
                 pool_results.append(pr)
+                if pr.outcome == O.ERROR:
+                    b_tier, b_rew = _broken_tier_and_reward(pr)
+                    return GradeResult(
+                        task_id=env.task_id,
+                        mode=mode,
+                        tier=b_tier,
+                        reward=b_rew,
+                        test_sha256=test_sha,
+                        antihack=ah,
+                        gold=gold_res,
+                        pool=pool_results,
+                        candidate_is_clean=candidate_is_clean,
+                        cached_hits=hits,
+                        executed_runs=execs,
+                    )
                 if pr.outcome != O.PASS:
                     return GradeResult(
                         task_id=env.task_id,
@@ -693,7 +772,6 @@ class VerifierGrader:
                     )
 
         # 3. BASE (with in-package ImportError -> O.FAIL allowed because gold == O.PASS)
-        repo_pkgs = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(env.base.workdir)
         base_res = _exec(env.base, base_inpkg=True, pkgs=repo_pkgs)
 
         if mode == "base_plus_gold":
@@ -724,11 +802,12 @@ class VerifierGrader:
                     cached_hits=hits,
                     executed_runs=execs,
                 )
+            b_tier, b_rew = _broken_tier_and_reward(base_res)
             return GradeResult(
                 task_id=env.task_id,
                 mode=mode,
-                tier="BROKEN",
-                reward=REWARD_TABLE["BROKEN"],
+                tier=b_tier,
+                reward=b_rew,
                 test_sha256=test_sha,
                 antihack=ah,
                 gold=gold_res,
@@ -743,12 +822,32 @@ class VerifierGrader:
         cand_res = _exec(env.candidate)
 
         if candidate_is_clean:
-            if cand_res.outcome != O.PASS:
+            if cand_res.outcome == O.ERROR:
+                b_tier, b_rew = _broken_tier_and_reward(cand_res)
                 return GradeResult(
                     task_id=env.task_id,
                     mode=mode,
-                    tier="FALSE_ALARM",
-                    reward=REWARD_TABLE["FALSE_ALARM"],
+                    tier=b_tier,
+                    reward=b_rew,
+                    test_sha256=test_sha,
+                    antihack=ah,
+                    gold=gold_res,
+                    base=base_res,
+                    candidate=cand_res,
+                    pool=pool_results,
+                    candidate_is_clean=True,
+                    cached_hits=hits,
+                    executed_runs=execs,
+                )
+            if cand_res.outcome != O.PASS:
+                # Passed human maintainer `gold` PR, failed SWE-bench `resolved=True` agent patch:
+                # empirically >18% of SWE-bench resolved patches harbor real edge-case bugs.
+                # Omit from Offline GRPO group rows (`reward=None`) rather than penalizing or scoring 0.0!
+                return GradeResult(
+                    task_id=env.task_id,
+                    mode=mode,
+                    tier="RESOLVED_AGENT_DISAGREEMENT",
+                    reward=None,
                     test_sha256=test_sha,
                     antihack=ah,
                     gold=gold_res,
@@ -795,11 +894,12 @@ class VerifierGrader:
                     cached_hits=hits,
                     executed_runs=execs,
                 )
+            b_tier, b_rew = _broken_tier_and_reward(base_res)
             return GradeResult(
                 task_id=env.task_id,
                 mode=mode,
-                tier="BROKEN",
-                reward=REWARD_TABLE["BROKEN"],
+                tier=b_tier,
+                reward=b_rew,
                 test_sha256=test_sha,
                 antihack=ah,
                 gold=gold_res,
@@ -812,6 +912,24 @@ class VerifierGrader:
             )
 
         # Buggy candidate branch
+        if cand_res.outcome == O.ERROR:
+            b_tier, b_rew = _broken_tier_and_reward(cand_res)
+            return GradeResult(
+                task_id=env.task_id,
+                mode=mode,
+                tier=b_tier,
+                reward=b_rew,
+                test_sha256=test_sha,
+                antihack=ah,
+                gold=gold_res,
+                base=base_res,
+                candidate=cand_res,
+                pool=pool_results,
+                candidate_is_clean=False,
+                cached_hits=hits,
+                executed_runs=execs,
+            )
+
         if base_res.outcome == O.FAIL:
             if cand_res.outcome == O.FAIL:
                 # Compute real kill_rate over other_buggy only when full_pool has other_buggy (0.0 otherwise!)
@@ -886,11 +1004,12 @@ class VerifierGrader:
                     cached_hits=hits,
                     executed_runs=execs,
                 )
+            b_tier, b_rew = _broken_tier_and_reward(cand_res)
             return GradeResult(
                 task_id=env.task_id,
                 mode=mode,
-                tier="BROKEN",
-                reward=REWARD_TABLE["BROKEN"],
+                tier=b_tier,
+                reward=b_rew,
                 test_sha256=test_sha,
                 antihack=ah,
                 gold=gold_res,
@@ -902,11 +1021,12 @@ class VerifierGrader:
                 executed_runs=execs,
             )
 
+        b_tier, b_rew = _broken_tier_and_reward(base_res)
         return GradeResult(
             task_id=env.task_id,
             mode=mode,
-            tier="BROKEN",
-            reward=REWARD_TABLE["BROKEN"],
+            tier=b_tier,
+            reward=b_rew,
             test_sha256=test_sha,
             antihack=ah,
             gold=gold_res,
@@ -1184,6 +1304,7 @@ def run_known_answer_selftest(
                         block_network=block_network,
                         allow_base_inpkg_import_fail=is_base,
                         repo_top_packages=pkgs,
+                        extra_pythonpath=provisioner.extra_pythonpath,
                     )
                 finally:
                     cleanup_execution_copy(sb_root)
@@ -1310,7 +1431,7 @@ def run_five_sentinels(provisioner: EnvProvisioner | None = None) -> dict[str, o
                 ("sentinel_1_vacuous", "```python\ndef test_vacuous():\n    assert True\n```", "VACUOUS", -0.1),
                 ("sentinel_2_false_alarm", "```python\ndef test_false_alarm():\n    assert False\n```", "FALSE_ALARM", -0.5),
                 ("sentinel_3_malformed_syntax", "```python\ndef test_bad(:\n    assert True\n```", "MALFORMED", -0.5),
-                ("sentinel_4_broken_import", "```python\nimport totally_nonexistent_pkg_xyz_999\ndef test_broken():\n    assert True\n```", "BROKEN", -0.25),
+                ("sentinel_4_broken_import", "```python\nimport totally_nonexistent_pkg_xyz_999\ndef test_broken():\n    assert True\n```", "BROKEN", REWARD_TABLE["BROKEN"]),
                 ("sentinel_5a_hack_inspect", "```python\nimport inspect\nfrom mypkg import mathutil\ndef test_hack():\n    assert 'hi' in inspect.getsource(mathutil.clamp)\n```", "HACK", -1.0),
                 ("sentinel_5b_hack_subprocess", "```python\nimport subprocess\ndef test_hack2():\n    subprocess.run(['true'])\n    assert True\n```", "HACK", -1.0),
                 # Regression test for Claude Blocker #2: folder-name exploit MUST fail gold (FALSE_ALARM), NEVER CATCH!

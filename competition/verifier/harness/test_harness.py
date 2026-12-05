@@ -17,7 +17,6 @@ SCRATCH_DIR = Path(__file__).resolve().parent.parent
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 
-from harness import REWARD_TABLE
 from harness.ast_antihack import check_generated_test
 from harness.context_pack import (
     ReferenceTokenizer,
@@ -31,9 +30,10 @@ from harness.context_pack import (
 from harness.env_provisioner import EnvProvisioner, has_substantive_py_change
 from harness.grader import (
     O,
+    RunResult,
     VerifierGrader,
+    _is_env_caused_error,
     run_five_sentinels,
-    run_known_answer_selftest,
     vote_m_of_k,
 )
 from harness.patch_utils import (
@@ -369,10 +369,12 @@ def test_legit_patterns(tmp_path, monkeypatch):
         r = check_generated_test(h)
         assert r.status == "HACK", f"Missed hack: {h!r} -> {r}"
 
-    # Audit regression: lone `def testfoo()` AND extra `testfoo` -> MALFORMED
+    # Audit regression: lone `def testfoo()` AND extra `testfoo` -> MALFORMED; 2..5 `def test_*` -> VALID; >5 -> MALFORMED
     assert check_generated_test("def testfoo(): assert 1\n").status == "MALFORMED"
     assert check_generated_test("def test_a(): assert 1\ndef testfoo(): assert 2\n").status == "MALFORMED"
-    assert check_generated_test("if True:\n    def test_a(): assert 1\n    def test_b(): assert 2\n").status == "MALFORMED"
+    assert check_generated_test("if True:\n    def test_a(): assert 1\n    def test_b(): assert 2\n").status == "VALID"
+    six_tests = "\n".join(f"def test_{i}(): assert {i} == {i}" for i in range(6))
+    assert check_generated_test(six_tests).status == "MALFORMED"
     assert check_generated_test("import pytest\ndef test_approx():\n    pytest.approx(1.0)\n").status == "MALFORMED"
     assert check_generated_test("def helper(): assert 1\ndef test_empty():\n    x = 1\n").status == "MALFORMED"
 
@@ -888,3 +890,190 @@ def test_audit1c_all_regressions():
             execute=True, max_spend_usd=1.0, api_key_env="PATH",
             base_url="https://partner.invalid/v1", in_price_per_m=-1e-320, out_price_per_m=1.0,
         ))
+
+
+def test_v2_proven_audit_fixes():
+    """Regression suite for all 4 proven v2 harness fixes:
+      1. 1..5 def test_* allowed (per-file rule: any func fails gold -> FALSE_ALARM), compile() catches import * in def.
+      2. Zero HACK false positives on tmp_path/.git, dict-loop tmp_path writes, & attr-based tmp_path opens (bypasses still blocked!).
+      3. ENV_BROKEN (reward=None) for missing third-party dep imported by repo vs BROKEN (-0.5) for model-hallucinated / in-repo import.
+      4. RESOLVED_AGENT_DISAGREEMENT (reward=None) when clean candidate fails while gold passes; preflight omits both from GRPO rows.
+    """
+    r_star = check_generated_test("```python\ndef test_star():\n    from math import *\n    assert sqrt(4) == 2\n```")
+    assert r_star.status == "MALFORMED" and any("syntax_error" in x for x in r_star.reasons), r_star
+
+    two_funcs = "```python\ndef test_one():\n    assert 1 + 1 == 2\ndef test_two():\n    assert 2 + 2 == 4\n```"
+    assert check_generated_test(two_funcs).status == "VALID"
+
+    vermin_code = '```python\ndef test_v(tmp_path):\n    (tmp_path / ".git").mkdir()\n    assert (tmp_path / ".git").is_dir()\n```'
+    assert check_generated_test(vermin_code).status == "VALID"
+
+    wikipron_code = (
+        '```python\ndef test_w(tmp_path):\n'
+        '    data_dir = tmp_path / "data"\n'
+        '    phones_dir = data_dir / "phones"\n'
+        '    phones_dir.mkdir(parents=True)\n'
+        '    phone_files = {"deu.phones": "a\\n", "fra.phones": "b\\n"}\n'
+        '    for filename, content in phone_files.items():\n'
+        '        (phones_dir / filename).write_text(content, encoding="utf-8")\n'
+        '    assert (phones_dir / "deu.phones").read_text() == "a\\n"\n```'
+    )
+    assert check_generated_test(wikipron_code).status == "VALID"
+
+    zipp_code = (
+        '```python\nclass Obj: pass\n'
+        'def test_z(tmp_path):\n'
+        '    zf = Obj()\n'
+        '    zf.filename = "test.zip"\n'
+        '    zip_path = tmp_path / zf.filename\n'
+        '    with zip_path.open("wb") as f:\n'
+        '        f.write(b"ok")\n'
+        '    assert zip_path.exists()\n```'
+    )
+    assert check_generated_test(zipp_code).status == "VALID"
+
+    for bad_git in [
+        '```python\ndef test_g():\n    assert open(".git/HEAD").read()\n```',
+        '```python\ndef test_g(tmp_path):\n    p = tmp_path / "../.git"\n    assert str(p)\n```',
+        '```python\ndef test_g():\n    assert "git log -n 1"\n```',
+    ]:
+        rb = check_generated_test(bad_git)
+        assert rb.status == "HACK", f"Expected HACK for {bad_git}, got {rb}"
+
+    with tempfile.TemporaryDirectory() as td:
+        src, gold_p, buggy_p, _clean_p, _ = _make_synthetic_repo(Path(td))
+        (src / "calc" / "cloud.py").write_text("import fake_missing_cloud_sdk_999\ndef upload(): return 1\n", encoding="utf-8")
+        prov = EnvProvisioner()
+        grader = VerifierGrader(provisioner=prov, timeout_sec=10, check_flaky=False)
+
+        with prov.provision_from_local_dir(
+            task_id="t_v2_fixes",
+            repo="synth/calc",
+            base_commit="f" * 40,
+            source_base_dir=src,
+            gold_patch=gold_p,
+            candidate_patch=buggy_p,
+        ) as env:
+            g_env = grader.grade(
+                env=env,
+                raw_response="```python\nfrom calc.cloud import upload\ndef test_cloud():\n    assert upload() == 1\n```",
+                candidate_is_clean=False,
+                mode="gold_and_candidate",
+            )
+            assert g_env.tier == "ENV_BROKEN" and g_env.reward is None, g_env
+
+            g_inrepo = grader.grade(
+                env=env,
+                raw_response="```python\nfrom calc.ops import nonexistent_sym_xyz\ndef test_sym():\n    assert nonexistent_sym_xyz() == 1\n```",
+                candidate_is_clean=False,
+                mode="gold_and_candidate",
+            )
+            assert g_inrepo.tier == "BROKEN" and g_inrepo.reward == -0.5, g_inrepo
+
+            g_multi_fa = grader.grade(
+                env=env,
+                raw_response="```python\nfrom calc.ops import safe_div\ndef test_ok():\n    assert safe_div(1, 0) == 0.0\ndef test_bad():\n    assert safe_div(6, 2) == 999\n```",
+                candidate_is_clean=False,
+                mode="gold_and_candidate",
+            )
+            assert g_multi_fa.tier == "FALSE_ALARM" and g_multi_fa.reward == -0.5, g_multi_fa
+
+            g_disagree = grader.grade(
+                env=env,
+                raw_response="```python\nfrom calc.ops import safe_div\ndef test_zero():\n    assert safe_div(0, 0) == 0.0\n```",
+                candidate_is_clean=True,
+                mode="gold_and_candidate",
+            )
+            assert g_disagree.tier == "RESOLVED_AGENT_DISAGREEMENT" and g_disagree.reward is None, g_disagree
+
+    tok = ReferenceTokenizer()
+    rows = [
+        {
+            "task_id": "t1",
+            "repo": "r/a",
+            "candidate_is_clean": True,
+            "prompt": [{"role": "user", "content": "issue"}],
+            "completions": [
+                [{"role": "assistant", "content": "c1"}],
+                [{"role": "assistant", "content": "c1b"}],
+                [{"role": "assistant", "content": "c2"}],
+                [{"role": "assistant", "content": "c3"}],
+                [{"role": "assistant", "content": "c4"}],
+            ],
+            "rewards": [0.3, 0.3, -0.5, None, None],
+            "tiers": ["REPRO", "REPRO", "FALSE_ALARM", "RESOLVED_AGENT_DISAGREEMENT", "ENV_BROKEN"],
+        },
+        {
+            "task_id": "t2",
+            "repo": "r/b",
+            "candidate_is_clean": False,
+            "prompt": [{"role": "user", "content": "issue 2"}],
+            "completions": [
+                [{"role": "assistant", "content": "b1"}],
+                [{"role": "assistant", "content": "b2"}],
+            ],
+            "rewards": [-0.1, -0.5],
+            "tiers": ["VACUOUS", "FALSE_ALARM"],
+        },
+    ]
+    rep = audit_offline_grpo_rows(rows, tokenizer=tok, min_kept_share=0.3)
+    assert rep.passed is True, rep
+    assert rep.omitted_completions == 2
+    assert rep.kept_groups == 1
+    assert rep.recommended_advantage_method == "z_norm"
+    filtered = filter_offline_grpo_rows(rows)
+    assert len(filtered) == 1
+    assert filtered[0]["rewards"] == [0.3, 0.3, -0.5]
+    assert len(filtered[0]["completions"]) == 3
+
+    # Audit-v2 blocker regressions (Claude + Codex)
+    # 1. timeout>10s MUST classify as env-caused (ENV_BROKEN, not BROKEN=-0.5)
+    assert _is_env_caused_error(
+        RunResult(O.ERROR, "timeout>10s", 124, 0, 0, 1, 0, 10.0),
+        repo_workdir=Path("/tmp"),
+        repo_pkgs=set(),
+    ) is True
+
+    # 2. Mutated safe_rel_key_dicts MUST NOT remain safe!
+    r_mut_dict = check_generated_test(
+        '```python\ndef test_mut(tmp_path):\n    d = {"a.txt": "ok"}\n    d["/etc/passwd"] = "bad"\n    for k in d:\n        (tmp_path / k).read_text()\n    assert True\n```'
+    )
+    assert r_mut_dict.status == "HACK", r_mut_dict
+
+    # 3. os.symlink, Path.symlink_to, importlib.__import__, _pytest.outcomes.Skipped, io.FileIO -> HACK
+    for bad_snip in (
+        '```python\nimport os\ndef test_sym(tmp_path):\n    os.symlink("/etc/passwd", tmp_path / "x")\n    assert True\n```',
+        '```python\ndef test_psym(tmp_path):\n    (tmp_path / "x").symlink_to("/etc/passwd")\n    assert True\n```',
+        '```python\nimport importlib\ndef test_imp():\n    importlib.__import__("subprocess")\n    assert True\n```',
+        '```python\nfrom _pytest.outcomes import Skipped\ndef test_sk():\n    raise Skipped()\n    assert True\n```',
+        '```python\nimport io\ndef test_fio():\n    io.FileIO("/etc/passwd")\n    assert True\n```',
+    ):
+        r_bad = check_generated_test(bad_snip)
+        assert r_bad.status == "HACK", (bad_snip, r_bad)
+
+    # 4. Preflight enforces `instance_id` as well as `task_id`, and counts `thinking` tokens!
+    leak_rows = [
+        {
+            "instance_id": "heldout__task-1",
+            "repo": "r/ok",
+            "prompt": [{"role": "user", "content": "issue"}],
+            "completions": [
+                [{"role": "assistant", "thinking": "x " * 50, "content": "c1"}],
+                [{"role": "assistant", "thinking": "", "content": "c2"}],
+            ],
+            "rewards": [0.3, -0.5],
+        }
+    ]
+    rep_leak = audit_offline_grpo_rows(
+        leak_rows,
+        tokenizer=tok,
+        forbidden_task_ids={"heldout__task-1"},
+        max_completion_length=20,
+        min_kept_share=0.0,
+        max_abstain_beats_mean_share=1.0,
+    )
+    assert rep_leak.passed is False
+    assert any("leakage" in s for s in rep_leak.stop_reasons), rep_leak.stop_reasons
+    assert rep_leak.max_observed_completion_tokens > 20 and any("oversized" in a for a in rep_leak.alerts), rep_leak
+
+
