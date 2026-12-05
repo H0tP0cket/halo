@@ -102,8 +102,10 @@ def run_parity_and_sft_smoke(
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         dtype=torch.bfloat16,
+        attn_implementation="flash_attention_4",
         device_map="cuda:0",
     )
+    vol.commit()  # Persist 40 GB BF16 HF cache to /vol immediately so future runs load in ~8s!
     model.eval()
     stop_ids = [tok.eos_token_id]
     for st in ("<|return|>", "<|call|>"):
@@ -112,7 +114,7 @@ def run_parity_and_sft_smoke(
             stop_ids.append(tid)
 
     max_new = 2560
-    batch_size = 4
+    batch_size = 2
     parity_outputs: list[dict[str, Any]] = []
     for start in range(0, len(parity_prompts), batch_size):
         batch = parity_prompts[start : start + batch_size]
@@ -307,7 +309,12 @@ seed: 42
     if sft_rc == 0 and merged_dir is not None:
         print(f"[PART B] Verifying stock HF reload from {merged_dir}...", flush=True)
         try:
-            m2 = AutoModelForCausalLM.from_pretrained(str(merged_dir), dtype=torch.bfloat16, device_map="cuda:0")
+            m2 = AutoModelForCausalLM.from_pretrained(
+                str(merged_dir),
+                dtype=torch.bfloat16,
+                attn_implementation="flash_attention_4",
+                device_map="cuda:0",
+            )
             m2.eval()
             test_msgs = [
                 {"role": "system", "content": "Output ONE standalone pytest test inside a ```python block."},
