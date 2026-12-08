@@ -668,92 +668,21 @@ def load_eval_bundle(
     raise ValueError("Provide either --local-dir or --dataset")
 
 
-def score_single_model(
+def grade_generations_subset(
     *,
-    model_id: str,
     tasks: list[dict[str, Any]],
     prompts: list[dict[str, Any]],
     snapshots: dict[str, bytes],
-    seeds: list[int],
-    batch_size: int,
-    prefill_chunk: int,
-    max_new_tokens: int,
-    temperature: float,
-    top_p: float,
-    reasoning_effort: str,
-    grade_workers: int,
-) -> dict[str, Any]:
-    import gc
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    t_model_start = time.monotonic()
-    harmony_tpl = HARMONY_TEMPLATE_PATH.read_text(encoding="utf-8")
-    tok = AutoTokenizer.from_pretrained(model_id)
-    tok.chat_template = harmony_tpl
-    if tok.pad_token_id is None:
-        tok.pad_token = tok.eos_token
-    tok.padding_side = "left"
-
-    stop_ids: list[int] = []
-    eos_raw = tok.eos_token_id
-    if isinstance(eos_raw, int) and eos_raw >= 0:
-        stop_ids.append(eos_raw)
-    elif isinstance(eos_raw, (list, tuple)):
-        for tid in eos_raw:
-            if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
-                stop_ids.append(tid)
-    for st in ("<|return|>", "<|call|>"):
-        tid = tok.convert_tokens_to_ids(st)
-        if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
-            stop_ids.append(tid)
-
-    rendered = [
-        tok.apply_chat_template(
-            [{"role": "system", "content": p["system_content"]}, {"role": "user", "content": p["user_content"]}],
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=reasoning_effort,
-        )
-        for p in prompts
-    ]
-
-    t_load0 = time.monotonic()
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        dtype=torch.bfloat16,
-        attn_implementation="flash_attention_4",
-        device_map="cuda:0",
-    )
-    model.eval()
-    load_sec = round(time.monotonic() - t_load0, 2)
-    print(f"[MODEL] Loaded {model_id} in {load_sec}s on {torch.cuda.get_device_name(0)}", flush=True)
-
-    all_gens: list[dict[str, Any]] = []
-    t_gen0 = time.monotonic()
-    for s in seeds:
-        seed_gens = generate_batch_fast(
-            model,
-            tok,
-            rendered,
-            batch_size=batch_size,
-            prefill_chunk=prefill_chunk,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            seed=s,
-            stop_ids=stop_ids,
-        )
-        all_gens.extend(seed_gens)
-    gen_sec = round(time.monotonic() - t_gen0, 2)
-
-    # Free GPU memory cleanly before CPU grading (or before loading 2nd model)
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # Provision all tasks from offline snapshots (ZERO GitHub cloning!)
+    gens: list[dict[str, Any]],
+    grade_workers: int = 8,
+) -> tuple[list[dict[str, Any]], str]:
+    """Grade a list of generation dicts using the exact VerifierGrader + gold-free (base, candidate) contract."""
     t_grade0 = time.monotonic()
+    prompt_by_idx = {int(p["prompt_idx"]): p for p in prompts}
+    # Fallback to list index if prompt_idx not keyed identically
+    def _get_prompt(pidx: int) -> dict[str, Any]:
+        return prompt_by_idx.get(pidx, prompts[pidx])
+
     work_root = Path(tempfile.mkdtemp(prefix="halo_eval_sub_"))
     try:
         prov = EnvProvisioner(python_bin=sys.executable, work_root=work_root / "prov")
@@ -781,7 +710,7 @@ def score_single_model(
             repo_pkgs_by_id[iid] = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(env.base.workdir)
 
         def _grade_one(g: dict[str, Any]) -> dict[str, Any]:
-            p = prompts[g["prompt_idx"]]
+            p = _get_prompt(int(g["prompt_idx"]))
             iid = p["instance_id"]
             env = envs[iid]
             is_clean = bool(p["candidate_is_clean"])
@@ -887,17 +816,18 @@ def score_single_model(
 
         graded: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=grade_workers) as ex:
-            futs = [ex.submit(_grade_one, g) for g in all_gens]
+            futs = [ex.submit(_grade_one, g) for g in gens]
             for done, fut in enumerate(as_completed(futs), 1):
                 graded.append(fut.result())
-                if done % 80 == 0 or done == len(all_gens):
-                    print(f"[GRADE] {done}/{len(all_gens)} ({time.monotonic() - t_grade0:.1f}s)", flush=True)
-        grade_sec = round(time.monotonic() - t_grade0, 2)
+                if done % 80 == 0 or done == len(gens):
+                    print(f"[GRADE] {done}/{len(gens)} ({time.monotonic() - t_grade0:.1f}s)", flush=True)
         net_backend = prov._net_backend
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
+    return graded, net_backend
 
-    # Compute Overall + Per-Slice metrics
+
+def summarize_graded_records(graded: list[dict[str, Any]], *, seeds: list[int]) -> tuple[dict[str, Any], dict[str, Any]]:
     overall = compute_metrics_for_records(graded, seeds=seeds)
     slices: dict[str, Any] = {}
     for sl_name, pred in (
@@ -910,6 +840,104 @@ def score_single_model(
         sub = [r for r in graded if pred(r)]
         if sub:
             slices[sl_name] = compute_metrics_for_records(sub, seeds=seeds)
+    return overall, slices
+
+
+def score_single_model(
+    *,
+    model_id: str,
+    tasks: list[dict[str, Any]],
+    prompts: list[dict[str, Any]],
+    snapshots: dict[str, bytes],
+    seeds: list[int],
+    batch_size: int,
+    prefill_chunk: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    reasoning_effort: str,
+    grade_workers: int,
+) -> dict[str, Any]:
+    import gc
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    t_model_start = time.monotonic()
+    harmony_tpl = HARMONY_TEMPLATE_PATH.read_text(encoding="utf-8")
+    tok = AutoTokenizer.from_pretrained(model_id)
+    tok.chat_template = harmony_tpl
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    tok.padding_side = "left"
+
+    stop_ids: list[int] = []
+    eos_raw = tok.eos_token_id
+    if isinstance(eos_raw, int) and eos_raw >= 0:
+        stop_ids.append(eos_raw)
+    elif isinstance(eos_raw, (list, tuple)):
+        for tid in eos_raw:
+            if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
+                stop_ids.append(tid)
+    for st in ("<|return|>", "<|call|>"):
+        tid = tok.convert_tokens_to_ids(st)
+        if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
+            stop_ids.append(tid)
+
+    rendered = [
+        tok.apply_chat_template(
+            [{"role": "system", "content": p["system_content"]}, {"role": "user", "content": p["user_content"]}],
+            tokenize=False,
+            add_generation_prompt=True,
+            reasoning_effort=reasoning_effort,
+        )
+        for p in prompts
+    ]
+
+    t_load0 = time.monotonic()
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        dtype=torch.bfloat16,
+        attn_implementation="flash_attention_4",
+        device_map="cuda:0",
+    )
+    model.eval()
+    load_sec = round(time.monotonic() - t_load0, 2)
+    print(f"[MODEL] Loaded {model_id} in {load_sec}s on {torch.cuda.get_device_name(0)}", flush=True)
+
+    all_gens: list[dict[str, Any]] = []
+    t_gen0 = time.monotonic()
+    for s in seeds:
+        seed_gens = generate_batch_fast(
+            model,
+            tok,
+            rendered,
+            batch_size=batch_size,
+            prefill_chunk=prefill_chunk,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=s,
+            stop_ids=stop_ids,
+        )
+        all_gens.extend(seed_gens)
+    gen_sec = round(time.monotonic() - t_gen0, 2)
+
+    # Free GPU memory cleanly before CPU grading (or before loading 2nd model)
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Provision all tasks from offline snapshots (ZERO GitHub cloning!)
+    t_grade0 = time.monotonic()
+    graded, net_backend = grade_generations_subset(
+        tasks=tasks,
+        prompts=prompts,
+        snapshots=snapshots,
+        gens=all_gens,
+        grade_workers=grade_workers,
+    )
+    grade_sec = round(time.monotonic() - t_grade0, 2)
+    overall, slices = summarize_graded_records(graded, seeds=seeds)
 
     return {
         "model_id": model_id,
