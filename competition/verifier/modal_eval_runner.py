@@ -33,7 +33,7 @@ vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
     gpu="B200:1",
     cpu=8.0,
     memory=98304,
-    timeout=3600,
+    timeout=7200,
     volumes={"/vol": vol},
 )
 def run_eval_b200(
@@ -97,7 +97,10 @@ def run_eval_b200(
         ]
         m = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="flash_attention_4", device_map="cuda:0")
         m.eval()
-        fast_out = es.generate_batch_fast(
+        fast_bs1 = es.generate_batch_fast(
+            m, tok, rendered, batch_size=1, prefill_chunk=1, max_new_tokens=128, temperature=0.0, top_p=1.0, seed=42, stop_ids=stop_ids
+        )
+        fast_bs4 = es.generate_batch_fast(
             m, tok, rendered, batch_size=4, prefill_chunk=2, max_new_tokens=128, temperature=0.0, top_p=1.0, seed=42, stop_ids=stop_ids
         )
         hf_texts = []
@@ -106,18 +109,24 @@ def run_eval_b200(
             with torch.inference_mode():
                 g = m.generate(**enc, max_new_tokens=128, do_sample=False, eos_token_id=stop_ids, pad_token_id=tok.pad_token_id)
             hf_texts.append(tok.decode(g[0][enc["input_ids"].shape[1]:], skip_special_tokens=False))
-        exact = sum(1 for fo, ht in zip(fast_out, hf_texts) if fo["raw_text"] == ht)
-        prefix_fracs = []
-        for fo, ht in zip(fast_out, hf_texts):
-            a, b = fo["raw_text"], ht
-            same = 0
-            for ca, cb in zip(a, b):
-                if ca == cb:
-                    same += 1
-                else:
-                    break
-            prefix_fracs.append(round(same / max(1, min(len(a), len(b))), 4))
-        parity_info = {"exact_4": exact, "prefix_fracs": prefix_fracs}
+
+        def _cmp(outs_a, outs_b):
+            ex = sum(1 for a, b in zip(outs_a, outs_b) if a == b)
+            fracs = []
+            for a, b in zip(outs_a, outs_b):
+                same = 0
+                for ca, cb in zip(a, b):
+                    if ca == cb:
+                        same += 1
+                    else:
+                        break
+                fracs.append(round(same / max(1, min(len(a), len(b))), 4))
+            return {"exact_4": ex, "prefix_fracs": fracs}
+
+        parity_info = {
+            "fast_bs1_vs_hf_bs1": _cmp([x["raw_text"] for x in fast_bs1], hf_texts),
+            "fast_bs4_vs_hf_bs1": _cmp([x["raw_text"] for x in fast_bs4], hf_texts),
+        }
         print(f"[FAST-LOOP GREEDY PARITY] {json.dumps(parity_info)}", flush=True)
         del m
         torch.cuda.empty_cache()
