@@ -314,6 +314,7 @@ def main(
     limit_tasks: int = 0,
     n_grade_shards: int = 16,
     verify_greedy_parity: bool = False,
+    grade_only: bool = False,
 ) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import eval_submission as es
@@ -322,21 +323,34 @@ def main(
     seed_list = [int(x.strip()) for x in seeds.split(",") if x.strip()]
 
     # Phase 1: B200 GPU generation ONLY (commits per seed and exits GPU immediately)
-    gen_meta = generate_eval_b200.remote(
-        model_id=model_id,
-        run_tag=run_tag,
-        split_prefix=split_prefix,
-        arm=arm,
-        seeds=seed_list,
-        batch_size=batch_size,
-        prefill_chunk=prefill_chunk,
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        top_p=top_p,
-        reasoning_effort=reasoning_effort,
-        limit_tasks=limit_tasks if limit_tasks > 0 else None,
-        verify_greedy_parity=verify_greedy_parity,
-    )
+    if grade_only:
+        local_tasks_p = Path.home() / ".halo_verifier_runs" / "splits_v2" / f"{split_prefix}_tasks.jsonl"
+        all_t = [json.loads(ln) for ln in local_tasks_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if limit_tasks > 0:
+            all_t = all_t[:limit_tasks]
+        gen_meta = {
+            "gens_vol_path": f"/vol/evals/{run_tag}_gens.jsonl",
+            "task_ids": [t["instance_id"] for t in all_t],
+            "load_sec": 0.0,
+            "gen_sec": 0.0,
+            "fast_loop_greedy_parity": None,
+        }
+    else:
+        gen_meta = generate_eval_b200.remote(
+            model_id=model_id,
+            run_tag=run_tag,
+            split_prefix=split_prefix,
+            arm=arm,
+            seeds=seed_list,
+            batch_size=batch_size,
+            prefill_chunk=prefill_chunk,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+            limit_tasks=limit_tasks if limit_tasks > 0 else None,
+            verify_greedy_parity=verify_greedy_parity,
+        )
     task_ids = list(gen_meta["task_ids"])
     gens_vol_path = str(gen_meta["gens_vol_path"])
 

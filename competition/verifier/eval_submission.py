@@ -681,7 +681,7 @@ def grade_generations_subset(
     prompt_by_idx = {int(p["prompt_idx"]): p for p in prompts}
     # Fallback to list index if prompt_idx not keyed identically
     def _get_prompt(pidx: int) -> dict[str, Any]:
-        return prompt_by_idx.get(pidx, prompts[pidx])
+        return prompt_by_idx[pidx] if pidx in prompt_by_idx else prompts[pidx]
 
     work_root = Path(tempfile.mkdtemp(prefix="halo_eval_sub_"))
     try:
