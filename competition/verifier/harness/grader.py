@@ -27,6 +27,7 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -249,6 +250,9 @@ def _collect_repo_imported_roots(workdir: Path) -> set[str]:
     return roots
 
 
+_TIMEOUT_RECHECK_LOCK = threading.Lock()
+
+
 def _is_env_caused_error(
     res: RunResult,
     *,
@@ -256,11 +260,12 @@ def _is_env_caused_error(
     repo_pkgs: set[str],
     repo_imported_roots: set[str] | None = None,
 ) -> bool:
-    """Distinguish environment-caused errors (missing third-party repo deps, timeouts, flaky runs)
-    from model-caused errors (hallucinated imports, wrong in-repo symbols/submodules, syntax errors).
+    """Distinguish external environment-caused errors (missing third-party repo deps, flaky runs,
+    missing JUnit XML) from model-caused errors (confirmed timeouts, hallucinated imports, wrong
+    in-repo symbols/submodules, syntax errors).
     """
     reason = res.reason or ""
-    if reason.startswith(("timeout:", "timeout>", "flaky:", "no_junit_xml:", "malformed_junit_xml:", "pytest_error_rc=")):
+    if reason.startswith(("flaky:", "no_junit_xml:", "malformed_junit_xml:", "pytest_error_rc=")):
         return True
     if reason.startswith("import_error:"):
         tb = res.traceback_excerpt or ""
@@ -590,7 +595,8 @@ class VerifierGrader:
         if hit is not None:
             return hit, True
 
-        def _exec_once() -> RunResult:
+        def _exec_once(t_sec: int | None = None) -> RunResult:
+            eff_timeout = self.timeout_sec if t_sec is None else t_sec
             sb_root, work_dir, tmp_dir = create_isolated_execution_copy(
                 variant.workdir, exec_root=self.provisioner.exec_root
             )
@@ -607,7 +613,7 @@ class VerifierGrader:
                     targets=[test_fname],
                     python_bin=self.provisioner.python_bin,
                     network_wrapper=wrapper,
-                    timeout_sec=self.timeout_sec,
+                    timeout_sec=eff_timeout,
                     block_network=self.block_network,
                     allow_base_inpkg_import_fail=allow_base_inpkg_import_fail,
                     repo_top_packages=repo_top_packages,
@@ -617,6 +623,28 @@ class VerifierGrader:
                 cleanup_execution_copy(sb_root)
 
         res1 = _exec_once()
+        # Contention-safe timeout confirmation: if a test times out under parallel worker load,
+        # re-run ONCE sequentially under lock with +5s headroom (min 15s). If it still times out
+        # alone, mark confirmed_timeout (model-caused TIMEOUT=-0.5); else grade its real outcome.
+        if res1.outcome == O.ERROR and (res1.reason or "").startswith(("timeout>", "timeout:")):
+            recheck_sec = max(15, self.timeout_sec + 5)
+            with _TIMEOUT_RECHECK_LOCK:
+                res_seq = _exec_once(t_sec=recheck_sec)
+            if res_seq.outcome == O.ERROR and (res_seq.reason or "").startswith(("timeout>", "timeout:")):
+                res1 = RunResult(
+                    outcome=O.ERROR,
+                    reason=f"confirmed_timeout>{recheck_sec}s",
+                    returncode=124,
+                    executed=0,
+                    failures=0,
+                    errors=1,
+                    skipped=0,
+                    duration_sec=res_seq.duration_sec,
+                    exc_type="TimeoutExpired",
+                    traceback_excerpt=res_seq.traceback_excerpt,
+                )
+            else:
+                res1 = res_seq
         if self.check_flaky and res1.outcome in (O.PASS, O.FAIL):
             res2 = _exec_once()
             if res2.outcome != res1.outcome:
@@ -700,6 +728,8 @@ class VerifierGrader:
 
         def _broken_tier_and_reward(err_res: RunResult) -> tuple[str, float | None]:
             nonlocal _repo_imp_cache
+            if (err_res.reason or "").startswith(("confirmed_timeout>", "timeout>", "timeout:")):
+                return "TIMEOUT", REWARD_TABLE["TIMEOUT"]
             if _repo_imp_cache is None:
                 _repo_imp_cache = _collect_repo_imported_roots(env.gold.workdir)
             if _is_env_caused_error(

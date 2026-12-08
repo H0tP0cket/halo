@@ -47,6 +47,7 @@ SCRATCH_DIR = Path(__file__).resolve().parent
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 
+from harness import REWARD_TABLE
 from harness.context_pack import (
     DEFAULT_TOKEN_BUDGET,
     ReferenceTokenizer,
@@ -61,7 +62,9 @@ from harness.grader import VerifierGrader, run_five_sentinels, vote_m_of_k
 from harness.patch_utils import extract_candidate_only_identifiers
 
 CACHE_DIR = Path("/tmp/halo_ds_cache")
-DEFAULT_RUNTIME_DIR = Path(os.environ.get("HALO_VERIFIER_RUN_DIR", "/tmp/halo_verifier_runs"))
+DEFAULT_RUNTIME_DIR = Path(
+    os.environ.get("HALO_VERIFIER_RUN_DIR", str(Path.home() / ".halo_verifier_runs"))
+)
 DEV_PAIRS_PATH = Path(
     os.environ.get("HALO_DEV_PAIRS_PATH", str(SCRATCH_DIR / "dev_gate0b_paired_diffs.json"))
 )
@@ -1180,7 +1183,7 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             })
             return
 
-        # Provider output-cap truncation (`finish_reason == "length"`) -> explicit TRUNCATED tier (NEVER penalize as MALFORMED -0.5!)
+        # Provider output-cap truncation (`finish_reason == "length"`) -> TRUNCATED (-0.5 in RL so model avoids runaway CoT)
         if any_trunc_len:
             _record_and_flush({
                 "instance_id": it["instance_id"],
@@ -1190,7 +1193,7 @@ def run_paid_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 "candidate_is_clean": it["candidate_is_clean"],
                 "k_idx": k_idx,
                 "tier": "TRUNCATED",
-                "reward": None,
+                "reward": REWARD_TABLE["TRUNCATED"],
                 "kill_rate": 0.0,
                 "gold_reason": "",
                 "api_error": "",

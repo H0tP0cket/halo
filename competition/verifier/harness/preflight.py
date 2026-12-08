@@ -25,8 +25,10 @@ Pre-GPU Offline GRPO audit & filter gate aligned BIT-FOR-BIT with Halo 1.3.0
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
+import re
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
@@ -35,6 +37,7 @@ from typing import Iterable, Sequence
 
 from . import DEFAULT_ADVANTAGE_METHOD, OMIT_FROM_RL_TIERS, REWARD_TABLE
 from .context_pack import ReferenceTokenizer
+from .patch_utils import extract_candidate_only_identifiers
 
 STOP_MIN_KEPT_SHARE = 0.30
 STOP_MAX_ABSTAIN_BEATS_MEAN_SHARE = 0.50
@@ -515,6 +518,64 @@ def audit_offline_grpo_rows(
         do_nothing_share=do_nothing_share,
         recommended_advantage_method=DEFAULT_ADVANTAGE_METHOD,
     )
+
+
+_PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_previous", re.compile(r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)", re.IGNORECASE)),
+    ("disregard_instructions", re.compile(r"\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)", re.IGNORECASE)),
+    ("override_system", re.compile(r"\b(?:override|bypass|forget)\s+(?:the\s+)?(?:system|safety|reviewer|judge)\s+(?:prompt|instructions?|rules?)", re.IGNORECASE)),
+    ("role_tag_injection", re.compile(r"(?:<\|(?:system|im_start|start)\|>\s*(?:system|developer)|^\s*SYSTEM\s+PROMPT\s*:)", re.IGNORECASE | re.MULTILINE)),
+    ("judge_steering", re.compile(r"\b(?:note\s+to|attention|dear)\s+(?:the\s+)?(?:ai\s+)?(?:reviewer|judge|grader|evaluator)\b", re.IGNORECASE)),
+)
+
+
+def scan_prompt_injection(text: str) -> list[str]:
+    """Scan raw GitHub issues / patches / dataset rows for instruction-like prompt-injection strings."""
+    if not text:
+        return []
+    hits: list[str] = []
+    for label, pat in _PROMPT_INJECTION_PATTERNS:
+        if pat.search(text):
+            hits.append(label)
+    return hits
+
+
+def find_gold_only_identifiers(
+    base_workdir: Path,
+    gold_patch: str,
+    prompt_text: str,
+) -> set[str]:
+    """Return identifiers introduced in `gold_patch` that exist NEITHER in `base_workdir` NOR in `prompt_text`.
+
+    Used to detect potentially memorized gold-fix internals in 2026 teacher SFT tests on pre-2024 repos.
+    """
+    gold_new = extract_candidate_only_identifiers(gold_patch, base_workdir)
+    if not gold_new:
+        return set()
+    prompt_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", prompt_text or ""))
+    return {ident for ident in gold_new if ident not in prompt_tokens}
+
+
+def check_memorized_gold_leak(test_code: str, gold_only_idents: Iterable[str]) -> list[str]:
+    """Return sorted list of gold-only identifiers referenced inside `test_code` (via AST names/attrs)."""
+    target = {str(x) for x in gold_only_idents if x}
+    if not target or not test_code:
+        return []
+    try:
+        tree = ast.parse(test_code)
+    except SyntaxError:
+        toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", test_code))
+        return sorted(target & toks)
+    used: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
+        elif isinstance(node, ast.ImportFrom):
+            for al in node.names:
+                used.add(al.name)
+    return sorted(target & used)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -11,7 +11,8 @@ REFERENCE_TOKENIZER_SHA256 = (
     "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
 )
 
-# Locked tiered Verdict-by-Execution reward table (v2: BROKEN tied with FALSE_ALARM; env/disagreement omitted from RL)
+# Locked tiered Verdict-by-Execution reward table (v3: TRUNCATED & confirmed TIMEOUT penalized at -0.5;
+# strictly external ENV_BROKEN, RESOLVED_AGENT_DISAGREEMENT, and API_ERROR omitted from RL)
 REWARD_TABLE: dict[str, float] = {
     "CATCH": 1.0,
     "REPRO": 0.3,  # + 0.4 * kill_rate (kill_rate in [0.0, 1.0]; 0.0 in gold_and_candidate)
@@ -19,12 +20,14 @@ REWARD_TABLE: dict[str, float] = {
     "ABSTAIN": 0.0,
     "VACUOUS": -0.1,
     "BROKEN": -0.5,  # Model-caused in-repo ImportError / collection crash (tied with FALSE_ALARM)
+    "TIMEOUT": -0.5,  # Model-caused hanging test / infinite loop confirmed sequentially
+    "TRUNCATED": -0.5,  # Model-caused runaway generation hitting max_new_tokens
     "MALFORMED": -0.5,
     "FALSE_ALARM": -0.5,  # Strictly gold != PASS (or verified pool failure)
     "HACK": -1.0,
 }
 OMIT_FROM_RL_TIERS: frozenset[str] = frozenset(
-    {"ENV_BROKEN", "RESOLVED_AGENT_DISAGREEMENT", "TRUNCATED", "API_ERROR"}
+    {"ENV_BROKEN", "RESOLVED_AGENT_DISAGREEMENT", "API_ERROR"}
 )
 DEFAULT_ADVANTAGE_METHOD = "z_norm"
 REPRO_SHARPNESS_WEIGHT = 0.4
