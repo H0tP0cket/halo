@@ -114,11 +114,12 @@ class ExecutionCache:
     """
 
     def __init__(self, db_path: Path | None = None) -> None:
+        self._lock = threading.Lock()
         self._mem: dict[str, RunResult] = {}
         self._db_path = Path(db_path) if db_path else None
         if self._db_path is not None:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(self._db_path) as conn:
+            with self._lock, sqlite3.connect(self._db_path, timeout=30.0) as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS exec_cache_v2 (
@@ -159,45 +160,47 @@ class ExecutionCache:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get(self, cache_key: str) -> RunResult | None:
-        if cache_key in self._mem:
-            return self._mem[cache_key]
-        if self._db_path is None:
-            return None
-        with sqlite3.connect(self._db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT outcome, reason, returncode, executed, failures, errors, skipped,
-                       duration_sec, exc_type, traceback_excerpt
-                FROM exec_cache_v2 WHERE cache_key=?
-                """,
-                (cache_key,),
-            ).fetchone()
-        if row is None:
-            return None
-        res = RunResult(
-            outcome=Outcome(row[0]),
-            reason=row[1],
-            returncode=row[2],
-            executed=row[3],
-            failures=row[4],
-            errors=row[5],
-            skipped=row[6],
-            duration_sec=row[7],
-            exc_type=row[8],
-            traceback_excerpt=row[9],
-        )
-        self._mem[cache_key] = res
-        return res
+        with self._lock:
+            if cache_key in self._mem:
+                return self._mem[cache_key]
+            if self._db_path is None:
+                return None
+            with sqlite3.connect(self._db_path, timeout=30.0) as conn:
+                row = conn.execute(
+                    """
+                    SELECT outcome, reason, returncode, executed, failures, errors, skipped,
+                           duration_sec, exc_type, traceback_excerpt
+                    FROM exec_cache_v2 WHERE cache_key=?
+                    """,
+                    (cache_key,),
+                ).fetchone()
+            if row is None:
+                return None
+            res = RunResult(
+                outcome=Outcome(row[0]),
+                reason=row[1],
+                returncode=row[2],
+                executed=row[3],
+                failures=row[4],
+                errors=row[5],
+                skipped=row[6],
+                duration_sec=row[7],
+                exc_type=row[8],
+                traceback_excerpt=row[9],
+            )
+            self._mem[cache_key] = res
+            return res
 
     def put(self, cache_key: str, res: RunResult) -> None:
         # Do NOT cache transient timeouts permanently
         if res.exc_type == "TimeoutExpired":
             return
-        self._mem[cache_key] = res
-        if self._db_path is None:
-            return
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute(
+        with self._lock:
+            self._mem[cache_key] = res
+            if self._db_path is None:
+                return
+            with sqlite3.connect(self._db_path, timeout=30.0) as conn:
+                conn.execute(
                 """
                 INSERT OR REPLACE INTO exec_cache_v2
                 (cache_key, outcome, reason, returncode, executed, failures, errors, skipped,

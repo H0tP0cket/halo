@@ -1,17 +1,24 @@
-"""16-Shard Parallel Modal CPU Grader for Train/Val Rollouts inside `halo:blackwell-1.3.0`.
+"""Hardened 16-Shard Parallel Modal CPU Grader for Train/Val Rollouts inside `halo:blackwell-1.3.0`.
 
-Grades any API or on-policy B200 rollout JSONL (Base K=8/16, DeepSeek K=1/K=2, Kimi, S1-Best K=12/16):
-  - Groups by `instance_id` so each repo is provisioned ONCE per shard and shares `ExecutionCache`.
-  - Uses offline `/vol/splits_v2/snapshots_all/<iid>.tar.gz` when present; shallow-fetches otherwise.
-  - Supports `pinned_wheels` Train tasks via isolated per-task `uv pip install --only-binary=:all:` + `extra_pythonpath`.
-  - Runs hardened `VerifierGrader` (`TRUNCATED=-0.5`, confirmed `TIMEOUT=-0.5`, AST anti-hack, `unshare -rn`)
-    PLUS `find_gold_only_identifiers` + `check_memorized_gold_leak` (anti-memorization audit for 2026 teachers).
+Fixes all forensic audit findings:
+  - Uses `candidate_patch=buggy_patch` (env.candidate) and `clean_candidate_patch=clean_patch`
+    with `pool_patches=()` -> eliminates `env.pool[1]` IndexError when `clean_patch == gold_patch`!
+  - Strict `pinned_wheels` erroring: raises RuntimeError (-> `ENV_BROKEN`, `reward=None`) if `uv` fails,
+    using per-task cache dirs to avoid cross-thread contention.
+  - Records full outcome telemetry (`base_outcome`, `cand_outcome`, `gold_outcome`, `antihack_passed`,
+    `kill_rate`, `gold_reason`, `cand_reason`, `base_reason`, `antihack_reasons`), PLUS both
+    `gold_leak_idents` AND `test_patch_leak_hits` (anti-memorization audit).
+  - Unconditionally marks `finish_reason == "length"` / `truncated_length` as `TRUNCATED (-0.5)`.
+  - Hands raw `content` cleanly to `VerifierGrader` (preserving `ast_antihack`'s `multiple_test_code_blocks`
+    guard and `<think>` stripping).
+  - Deduplicates input rollouts by `(prompt_idx, sample_idx)` (preferring `ok=True`), parameterizes `--arm`
+    and `--mode` (`gold_and_candidate` vs `base_plus_gold` for truly patch-blind `none` control),
+    and fails loudly on unmatched `instance_id`s.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -31,22 +38,6 @@ if modal.is_local():
     )
 vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S)
-
-
-def _extract_code_or_abstain(content: str, finish_reason: str) -> tuple[str, bool]:
-    txt = str(content or "").strip()
-    if not txt:
-        return "", (finish_reason == "length")
-    if txt == "PASS":
-        return "PASS", False
-    blocks = _CODE_BLOCK_RE.findall(txt)
-    if blocks:
-        return blocks[-1].strip() + "\n", False
-    if finish_reason == "length" and "```" in txt:
-        return "", True
-    return txt + "\n", False
-
 
 @app.function(
     image=image,
@@ -59,6 +50,8 @@ def grade_shard(
     shard_idx: int,
     task_groups: list[dict[str, Any]],
     split_prefix: str = "train",
+    arm: str = "diff_issue_first",
+    grader_mode: str = "gold_and_candidate",
     check_gold_leak: bool = True,
 ) -> list[dict[str, Any]]:
     import os
@@ -74,19 +67,21 @@ def grade_shard(
     from harness import REWARD_TABLE
     from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv
     from harness.grader import ExecutionCache, VerifierGrader
-    from harness.preflight import check_memorized_gold_leak, find_gold_only_identifiers
+    from harness.preflight import (
+        check_memorized_gold_leak,
+        check_test_patch_memorization,
+        find_gold_only_identifiers,
+    )
 
     vol.reload()
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
-    uv_cache = "/tmp/uv_grade_cache"
-    os.makedirs(uv_cache, exist_ok=True)
     snap_dir = Path("/vol/splits_v2/snapshots_all")
 
-    # Load prompt texts for anti-memorization check if enabled
     prompt_text_by_idx: dict[int, str] = {}
     if check_gold_leak:
-        pfile = Path(f"/vol/splits_v2/{split_prefix}_prompts_diff.jsonl")
+        arm_tag = "diff" if arm == "diff_issue_first" else "none"
+        pfile = Path(f"/vol/splits_v2/{split_prefix}_prompts_{arm_tag}.jsonl")
         if pfile.is_file():
             for ln in pfile.read_text(encoding="utf-8").splitlines():
                 if ln.strip():
@@ -99,17 +94,25 @@ def grade_shard(
         iid = task["instance_id"]
         tmp = Path(tempfile.mkdtemp(prefix=f"hgrd_{shard_idx}_"))
         wheel_dir = tmp / "_wheels"
+        uv_cache_dir = tmp / "_uv_cache"
         wheel_dir.mkdir(parents=True, exist_ok=True)
+        uv_cache_dir.mkdir(parents=True, exist_ok=True)
         out_rows: list[dict[str, Any]] = []
         try:
             extra_pp: list[Path] = []
-            if task.get("install_mode") == "pinned_wheels" and task.get("pinned_wheels") and uv_bin:
+            if task.get("install_mode") == "pinned_wheels" and task.get("pinned_wheels"):
+                if not uv_bin:
+                    raise RuntimeError("uv binary missing for pinned_wheels task")
                 ins = subprocess.run(
-                    [uv_bin, "pip", "install", "--only-binary=:all:", "--no-build-isolation", "--cache-dir", uv_cache, "--target", str(wheel_dir), *task["pinned_wheels"]],
-                    capture_output=True, text=True, timeout=45,
+                    [
+                        uv_bin, "pip", "install", "--only-binary=:all:", "--no-build-isolation",
+                        "--cache-dir", str(uv_cache_dir), "--target", str(wheel_dir), *task["pinned_wheels"],
+                    ],
+                    capture_output=True, text=True, timeout=60,
                 )
-                if ins.returncode == 0:
-                    extra_pp.append(wheel_dir)
+                if ins.returncode != 0:
+                    raise RuntimeError(f"uv wheel install failed rc={ins.returncode}: {ins.stderr[:240]}")
+                extra_pp.append(wheel_dir)
 
             prov = EnvProvisioner(
                 python_bin=sys.executable,
@@ -133,8 +136,9 @@ def grade_shard(
                     base_commit=task["base_commit"],
                     source_base_dir=src_base,
                     gold_patch=task["gold_patch"],
+                    candidate_patch=task["buggy_patch"]["patch"],
                     clean_candidate_patch=task["clean_patch"]["patch"],
-                    pool_patches=[task["clean_patch"]["patch"], task["buggy_patch"]["patch"]],
+                    pool_patches=(),
                 )
             else:
                 env = prov.provision(
@@ -142,15 +146,16 @@ def grade_shard(
                     repo=task["repo"],
                     base_commit=task["base_commit"],
                     gold_patch=task["gold_patch"],
+                    candidate_patch=task["buggy_patch"]["patch"],
                     clean_candidate_patch=task["clean_patch"]["patch"],
-                    pool_patches=[task["clean_patch"]["patch"], task["buggy_patch"]["patch"]],
+                    pool_patches=(),
                 )
 
             gold_only_cache: dict[int, set[str]] = {}
             for r in rollouts:
                 pidx = int(r["prompt_idx"])
                 is_clean = bool(r["candidate_is_clean"])
-                cand_var = env.clean_candidate if is_clean else env.pool[1]
+                cand_var = env.clean_candidate if is_clean else env.candidate
                 env_c = ProvisionedTaskEnv(
                     task_id=env.task_id,
                     repo=env.repo,
@@ -160,58 +165,95 @@ def grade_shard(
                     gold=env.gold,
                     candidate=cand_var,
                     clean_candidate=env.clean_candidate,
-                    pool=env.pool,
+                    pool=[],
                     other_buggy=[],
                 )
+
+                base_out = cand_out = gold_out = ""
+                base_reason = cand_reason = gold_reason = ""
+                antihack_ok = False
+                antihack_reasons: list[str] = []
+                kill_rate = 0.0
+                extracted_code = ""
+                gold_leak_hits: list[str] = []
+                tp_leak_hits: list[str] = []
 
                 if not r.get("ok", True):
                     tier = "API_ERROR"
                     reward = None
-                    code = ""
-                    leak_hits: list[str] = []
+                elif r.get("truncated_length") or r.get("is_truncated") or str(r.get("finish_reason", "")) == "length":
+                    tier = "TRUNCATED"
+                    reward = REWARD_TABLE["TRUNCATED"]
                 else:
-                    code, is_trunc = _extract_code_or_abstain(r.get("content", ""), str(r.get("finish_reason", "")))
-                    if is_trunc or r.get("is_truncated"):
-                        tier = "TRUNCATED"
-                        reward = REWARD_TABLE["TRUNCATED"]
-                        leak_hits = []
-                    else:
-                        gr = grader.grade(
-                            env=env_c,
-                            raw_response=code,
-                            candidate_is_clean=is_clean,
-                            mode="gold_and_candidate",
-                        )
-                        tier = gr.tier
-                        reward = gr.reward
-                        leak_hits = []
-                        if check_gold_leak and tier in ("CATCH", "REPRO") and gr.antihack is not None and gr.antihack.code:
-                            if pidx not in gold_only_cache:
-                                gold_only_cache[pidx] = find_gold_only_identifiers(
-                                    env.base.workdir,
-                                    task["gold_patch"],
-                                    prompt_text_by_idx.get(pidx, ""),
-                                )
-                            leak_hits = check_memorized_gold_leak(gr.antihack.code, gold_only_cache[pidx])
+                    gr = grader.grade(
+                        env=env_c,
+                        raw_response=str(r.get("content") or ""),
+                        candidate_is_clean=None if grader_mode == "base_plus_gold" else is_clean,
+                        mode=grader_mode,
+                    )
+                    tier = gr.tier
+                    reward = gr.reward
+                    kill_rate = float(gr.kill_rate or 0.0)
+                    if gr.antihack is not None:
+                        antihack_ok = gr.antihack.status == "VALID"
+                        antihack_reasons = list(gr.antihack.reasons)
+                        extracted_code = gr.antihack.code or ""
+                    if gr.base is not None:
+                        base_out, base_reason = gr.base.outcome.value, gr.base.reason
+                    if gr.candidate is not None:
+                        cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
+                    if gr.gold is not None:
+                        gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
+
+                    if check_gold_leak and tier in ("CATCH", "REPRO") and extracted_code:
+                        ptxt = prompt_text_by_idx.get(pidx, "")
+                        if pidx not in gold_only_cache:
+                            gold_only_cache[pidx] = find_gold_only_identifiers(
+                                env.base.workdir, task["gold_patch"], ptxt
+                            )
+                        gold_leak_hits = check_memorized_gold_leak(extracted_code, gold_only_cache[pidx])
+                        tp_leak_hits = check_test_patch_memorization(extracted_code, task.get("test_patch", ""), ptxt)
 
                 out_rows.append({
                     **r,
-                    "extracted_code": code,
+                    "grader_mode": grader_mode,
+                    "extracted_code": extracted_code,
                     "tier": tier,
                     "reward": reward,
-                    "gold_leak_idents": leak_hits,
-                    "gold_leak_flagged": bool(leak_hits),
+                    "kill_rate": kill_rate,
+                    "antihack_passed": antihack_ok,
+                    "antihack_reasons": antihack_reasons,
+                    "base_outcome": base_out,
+                    "base_reason": base_reason,
+                    "cand_outcome": cand_out,
+                    "cand_reason": cand_reason,
+                    "gold_outcome": gold_out,
+                    "gold_reason": gold_reason,
+                    "gold_leak_idents": gold_leak_hits,
+                    "test_patch_leak_hits": tp_leak_hits,
+                    "gold_leak_flagged": bool(gold_leak_hits or tp_leak_hits),
                 })
             return out_rows
         except Exception as exc:
             for r in rollouts:
                 out_rows.append({
                     **r,
+                    "grader_mode": grader_mode,
                     "extracted_code": "",
                     "tier": "ENV_BROKEN",
                     "reward": None,
-                    "grade_error": f"{type(exc).__name__}:{str(exc)[:160]}",
+                    "kill_rate": 0.0,
+                    "antihack_passed": False,
+                    "antihack_reasons": [],
+                    "base_outcome": "",
+                    "base_reason": "",
+                    "cand_outcome": "",
+                    "cand_reason": "",
+                    "gold_outcome": "",
+                    "gold_reason": "",
+                    "grade_error": f"{type(exc).__name__}:{str(exc)[:200]}",
                     "gold_leak_idents": [],
+                    "test_patch_leak_hits": [],
                     "gold_leak_flagged": False,
                 })
             return out_rows
@@ -227,7 +269,7 @@ def grade_shard(
                 tc = Counter(x["tier"] for x in graded)
                 print(
                     f"[GRADE SHARD {shard_idx}] tasks {done}/{len(task_groups)} | "
-                    f"rows={len(graded)} | CATCH={tc['CATCH']} REPRO={tc['REPRO']} FA={tc['FALSE_ALARM']} | "
+                    f"rows={len(graded)} | CATCH={tc['CATCH']} REPRO={tc['REPRO']} FA={tc['FALSE_ALARM']} ERR={tc['ENV_BROKEN']} | "
                     f"{time.monotonic() - t0:.0f}s",
                     flush=True,
                 )
@@ -240,17 +282,36 @@ def main(
     tasks_jsonl: str,
     out_jsonl: str,
     split_prefix: str = "train",
+    arm: str = "diff_issue_first",
+    grader_mode: str = "gold_and_candidate",
     n_shards: int = 16,
     check_gold_leak: bool = True,
 ) -> None:
     tasks = {r["instance_id"]: r for r in (json.loads(ln) for ln in Path(tasks_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())}
-    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for ln in Path(rollouts_jsonl).read_text(encoding="utf-8").splitlines():
-        if ln.strip():
-            row = json.loads(ln)
-            by_task[row["instance_id"]].append(row)
 
-    bundles = [{"task": tasks[iid], "rollouts": rlist} for iid, rlist in sorted(by_task.items()) if iid in tasks]
+    # Deduplicate by (prompt_idx, sample_idx), preferring ok=True (then latest line)
+    dedup: dict[tuple[int, int], dict[str, Any]] = {}
+    for ln in Path(rollouts_jsonl).read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        row = json.loads(ln)
+        key = (int(row["prompt_idx"]), int(row.get("sample_idx", 0)))
+        prev = dedup.get(key)
+        if prev is None or (not prev.get("ok") and row.get("ok")) or (prev.get("ok") == row.get("ok")):
+            dedup[key] = row
+
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    missing_iids: set[str] = set()
+    for row in dedup.values():
+        iid = row["instance_id"]
+        if iid not in tasks:
+            missing_iids.add(iid)
+        else:
+            by_task[iid].append(row)
+    if missing_iids:
+        raise ValueError(f"Unmatched instance_ids in rollouts_jsonl ({len(missing_iids)}): {sorted(missing_iids)[:5]}")
+
+    bundles = [{"task": tasks[iid], "rollouts": rlist} for iid, rlist in sorted(by_task.items())]
     shards: list[list[dict[str, Any]]] = [[] for _ in range(n_shards)]
     for i, b in enumerate(bundles):
         shards[i % n_shards].append(b)
@@ -261,6 +322,8 @@ def main(
         [i for i, _ in nonempty],
         [sh for _, sh in nonempty],
         [split_prefix] * len(nonempty),
+        [arm] * len(nonempty),
+        [grader_mode] * len(nonempty),
         [check_gold_leak] * len(nonempty),
     ):
         all_graded.extend(res)
@@ -282,6 +345,8 @@ def main(
         c_by_p[r["prompt_idx"]].append(r)
 
     summary = {
+        "grader_mode": grader_mode,
+        "arm": arm,
         "total_rows": len(all_graded),
         "buggy_prompts": len(b_by_p),
         "clean_prompts": len(c_by_p),
@@ -294,6 +359,8 @@ def main(
         "clean_repro_any_k": round(sum(1 for rs in c_by_p.values() if any(x["tier"] == "REPRO" for x in rs)) / max(1, len(c_by_p)), 4),
         "overall_gold_fail": round(sum(1 for r in all_graded if r["tier"] == "FALSE_ALARM") / max(1, len(all_graded)), 4),
         "gold_leak_flagged_count": sum(1 for r in all_graded if r.get("gold_leak_flagged")),
+        "test_patch_leak_count": sum(1 for r in all_graded if r.get("test_patch_leak_hits")),
+        "env_broken_count": sum(1 for r in all_graded if r["tier"] == "ENV_BROKEN"),
         "saved_to": str(out_p),
     }
     summary_p = out_p.with_name(out_p.stem + "_summary.json")

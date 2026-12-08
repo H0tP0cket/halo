@@ -540,24 +540,49 @@ def scan_prompt_injection(text: str) -> list[str]:
     return hits
 
 
+import builtins
+import keyword
+
+_PYTHON_BUILTINS_AND_KEYWORDS: frozenset[str] = frozenset(dir(builtins)) | frozenset(keyword.kwlist) | {
+    "self", "cls", "args", "kwargs", "pytest", "unittest", "mock", "patch", "MagicMock",
+}
+
+
 def find_gold_only_identifiers(
     base_workdir: Path,
     gold_patch: str,
     prompt_text: str,
 ) -> set[str]:
-    """Return identifiers introduced in `gold_patch` that exist NEITHER in `base_workdir` NOR in `prompt_text`.
+    """Return >=4-char non-builtin identifiers introduced in `gold_patch` absent from `base_workdir` & `prompt_text`.
 
     Used to detect potentially memorized gold-fix internals in 2026 teacher SFT tests on pre-2024 repos.
     """
     gold_new = extract_candidate_only_identifiers(gold_patch, base_workdir)
     if not gold_new:
         return set()
+    # Filter to >=4-char non-builtin/non-keyword identifiers
+    filtered = {
+        ident for ident in gold_new
+        if len(ident) >= 4 and ident not in _PYTHON_BUILTINS_AND_KEYWORDS
+    }
+    if not filtered:
+        return set()
+    # Check repo-wide `.py` files in base_workdir so symbols from untouched modules aren't false positives
+    repo_tokens: set[str] = set()
+    for p in base_workdir.rglob("*.py"):
+        if ".git" in p.parts or "__pycache__" in p.parts:
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        repo_tokens.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", txt))
     prompt_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", prompt_text or ""))
-    return {ident for ident in gold_new if ident not in prompt_tokens}
+    return {ident for ident in filtered if ident not in prompt_tokens and ident not in repo_tokens}
 
 
 def check_memorized_gold_leak(test_code: str, gold_only_idents: Iterable[str]) -> list[str]:
-    """Return sorted list of gold-only identifiers referenced inside `test_code` (via AST names/attrs)."""
+    """Return sorted list of gold-only identifiers referenced inside `test_code` (names, attrs, kwargs, imports)."""
     target = {str(x) for x in gold_only_idents if x}
     if not target or not test_code:
         return []
@@ -572,10 +597,37 @@ def check_memorized_gold_leak(test_code: str, gold_only_idents: Iterable[str]) -
             used.add(node.id)
         elif isinstance(node, ast.Attribute):
             used.add(node.attr)
+        elif isinstance(node, ast.keyword) and node.arg:
+            used.add(node.arg)
+        elif isinstance(node, ast.Import):
+            for al in node.names:
+                used.add(al.name.split(".")[0])
+                used.add(al.name)
         elif isinstance(node, ast.ImportFrom):
             for al in node.names:
                 used.add(al.name)
     return sorted(target & used)
+
+
+def check_test_patch_memorization(test_code: str, test_patch: str, prompt_text: str = "") -> list[str]:
+    """Detect verbatim non-trivial assertion lines from human `test_patch` copied into `test_code` (absent from prompt)."""
+    if not test_code or not test_patch:
+        return []
+    code_norm = re.sub(r"\s+", " ", test_code)
+    prompt_norm = re.sub(r"\s+", " ", prompt_text or "")
+    hits: list[str] = []
+    for ln in test_patch.splitlines():
+        if not ln.startswith("+") or ln.startswith("+++"):
+            continue
+        stmt = ln[1:].strip()
+        if len(stmt) < 32:
+            continue
+        if not (stmt.startswith("assert ") or "pytest.raises(" in stmt or "assertEqual(" in stmt):
+            continue
+        stmt_norm = re.sub(r"\s+", " ", stmt)
+        if stmt_norm in code_norm and stmt_norm not in prompt_norm:
+            hits.append(stmt[:120])
+    return hits
 
 
 def main(argv: Sequence[str] | None = None) -> int:

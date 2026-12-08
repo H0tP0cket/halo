@@ -46,38 +46,33 @@ if str(_THIS_DIR) not in sys.path:
 
 from harness import REWARD_TABLE  # noqa: E402
 from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv  # noqa: E402
-from harness.grader import ExecutionCache, GradeResult, VerifierGrader  # noqa: E402
+from harness.grader import ExecutionCache, GradeResult, Outcome, VerifierGrader  # noqa: E402
 from harness.patch_utils import collect_repo_top_level_packages  # noqa: E402
 
 HARMONY_TEMPLATE_PATH = _REPO_ROOT / "jinja-templates" / "gpt-oss" / "gpt-oss-harmony.jinja"
 _HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
 _HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S)
 
 
 def parse_harmony_output(raw_text: str, hit_max_tokens: bool) -> dict[str, Any]:
-    """Split Harmony output into analysis/final channels and extract Python test code or `PASS`."""
-    # Trim anything after first stop marker
+    """Split Harmony output into analysis/final channels (last match); unconditional truncation on hit_max_tokens."""
     cut = raw_text
     for marker in ("<|return|>", "<|endoftext|>", "<|call|>"):
         if marker in cut:
             cut = cut.split(marker, 1)[0]
 
-    m_an = _HARMONY_ANALYSIS_RE.search(cut)
-    m_fn = _HARMONY_FINAL_RE.search(cut)
-    analysis_text = m_an.group(1).strip() if m_an else ""
-    final_text = m_fn.group(1).strip() if m_fn else ""
+    an_matches = _HARMONY_ANALYSIS_RE.findall(cut)
+    fn_matches = _HARMONY_FINAL_RE.findall(cut)
+    analysis_text = an_matches[-1].strip() if an_matches else ""
+    final_text = fn_matches[-1].strip() if fn_matches else ""
 
-    # Fallback if model emitted direct code without final channel tag
     if not final_text and "<|channel|>" not in cut:
         final_text = cut.strip()
 
-    has_final = bool(final_text)
-    if hit_max_tokens and not has_final:
+    if hit_max_tokens:
         return {
             "analysis_text": analysis_text,
-            "final_text": "",
-            "extracted_code": "",
+            "final_text": final_text,
             "is_abstain": False,
             "is_truncated": True,
         }
@@ -85,34 +80,14 @@ def parse_harmony_output(raw_text: str, hit_max_tokens: bool) -> dict[str, Any]:
     if final_text.strip() == "PASS":
         return {
             "analysis_text": analysis_text,
-            "final_text": final_text,
-            "extracted_code": "PASS",
+            "final_text": "PASS",
             "is_abstain": True,
             "is_truncated": False,
-        }
-
-    blocks = _CODE_BLOCK_RE.findall(final_text)
-    if blocks:
-        code = blocks[-1].strip() + "\n"
-    elif "def test_" in final_text or "import " in final_text:
-        code = final_text.strip() + "\n"
-    else:
-        code = final_text.strip()
-
-    # If model hit max_new_tokens mid-code without closing fence and didn't finish cleanly, mark truncated
-    if hit_max_tokens and not blocks and "```" in final_text:
-        return {
-            "analysis_text": analysis_text,
-            "final_text": final_text,
-            "extracted_code": "",
-            "is_abstain": False,
-            "is_truncated": True,
         }
 
     return {
         "analysis_text": analysis_text,
         "final_text": final_text,
-        "extracted_code": code,
         "is_abstain": False,
         "is_truncated": False,
     }
@@ -288,8 +263,9 @@ def generate_batch_fast(
                 if step + 1 >= max_new_tokens or all(finished_flags[s] for s in active_slots):
                     break
 
-                # Active-row KV compaction whenever enough rows have finished
-                if newly_done and ((step + 1) % compact_every == 0 or sum(finished_flags[s] for s in active_slots) >= max(4, len(active_slots) // 4)):
+                # Active-row KV compaction whenever any rows have finished at periodic interval or >=25% done
+                finished_cnt = sum(1 for s in active_slots if finished_flags[s])
+                if finished_cnt > 0 and ((step + 1) % compact_every == 0 or finished_cnt >= max(4, len(active_slots) // 4)):
                     keep_local = [li for li, s in enumerate(active_slots) if not finished_flags[s]]
                     if not keep_local:
                         break
@@ -373,8 +349,9 @@ def provision_from_offline_snapshot(
         base_commit=task_row["base_commit"],
         source_base_dir=src_base,
         gold_patch=task_row["gold_patch"],
+        candidate_patch=task_row["buggy_patch"]["patch"],
         clean_candidate_patch=task_row["clean_patch"]["patch"],
-        pool_patches=[task_row["clean_patch"]["patch"], task_row["buggy_patch"]["patch"]],
+        pool_patches=(),
     )
 
 
@@ -394,6 +371,81 @@ def _is_gold_free_accept(rec: dict[str, Any]) -> bool:
     return rec.get("base_outcome") == "FAIL" and rec.get("cand_outcome") == "PASS"
 
 
+def _index_records_by_task(
+    records: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, list[dict[str, Any]]]], dict[tuple[str, int], dict[str, dict[str, Any]]], dict[str, str]]:
+    by_task_seed: dict[tuple[str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
+    by_task: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {"clean": [], "buggy": []})
+    task_repo: dict[str, str] = {}
+    for r in records:
+        iid = r["instance_id"]
+        task_repo[iid] = r["repo"].lower()
+        side = "clean" if r["candidate_is_clean"] else "buggy"
+        by_task_seed[(iid, int(r["seed"]))][side] = r
+        by_task[iid][side].append(r)
+    return by_task, by_task_seed, task_repo
+
+
+def _point_stats_from_index(
+    by_task: dict[str, dict[str, list[dict[str, Any]]]],
+    by_task_seed: dict[tuple[str, int], dict[str, dict[str, Any]]],
+    sub_tasks: list[str],
+    seeds: list[int],
+) -> dict[str, float]:
+    """Compute all metrics over `sub_tasks` preserving exact bootstrap multiplicity for every metric."""
+    buggy_rows = []
+    clean_rows = []
+    all_rows = []
+    pw_at1_scores = []
+    strict_pair_at1 = []
+    gold_pair_at1 = []
+    pw_vote_scores = []
+    catch_at_k = []
+    for iid in sub_tasks:
+        bs = by_task[iid]["buggy"]
+        cs = by_task[iid]["clean"]
+        buggy_rows.extend(bs)
+        clean_rows.extend(cs)
+        all_rows.extend(bs)
+        all_rows.extend(cs)
+        catch_at_k.append(1.0 if any(x["tier"] == "CATCH" for x in bs) else 0.0)
+        vb = sum(1 for x in bs if _is_gold_free_reject(x))
+        vc = sum(1 for x in cs if _is_gold_free_reject(x))
+        pw_vote_scores.append(1.0 if vb > vc else (0.5 if vb == vc else 0.0))
+        for s in seeds:
+            pair = by_task_seed.get((iid, int(s)), {})
+            if "buggy" in pair and "clean" in pair:
+                rb = _is_gold_free_reject(pair["buggy"])
+                rc = _is_gold_free_reject(pair["clean"])
+                ac = _is_gold_free_accept(pair["clean"])
+                pw_at1_scores.append(1.0 if (rb and not rc) else (0.5 if rb == rc else 0.0))
+                strict_pair_at1.append(1.0 if (rb and ac) else 0.0)
+                gold_pair_at1.append(1.0 if (pair["buggy"]["tier"] == "CATCH" and pair["clean"]["tier"] == "REPRO") else 0.0)
+
+    nb = max(1, len(buggy_rows))
+    nc = max(1, len(clean_rows))
+    na = max(1, len(all_rows))
+    nt = max(1, len(sub_tasks))
+    return {
+        "pairwise_acc_at1": sum(pw_at1_scores) / max(1, len(pw_at1_scores)),
+        "pairwise_acc_vote_k": sum(pw_vote_scores) / nt,
+        "strict_pair_win_at1": sum(strict_pair_at1) / max(1, len(strict_pair_at1)),
+        "gold_pair_win_at1": sum(gold_pair_at1) / max(1, len(gold_pair_at1)),
+        "buggy_catch_at1": sum(1 for x in buggy_rows if x["tier"] == "CATCH") / nb,
+        "buggy_catch_at_k": sum(catch_at_k) / nt,
+        "overall_gold_fail": sum(1 for x in all_rows if x["tier"] == "FALSE_ALARM") / na,
+        "buggy_gold_fail": sum(1 for x in buggy_rows if x["tier"] == "FALSE_ALARM") / nb,
+        "clean_gold_fail": sum(1 for x in clean_rows if x["tier"] == "FALSE_ALARM") / nc,
+        "clean_repro_at1": sum(1 for x in clean_rows if x["tier"] == "REPRO") / nc,
+        "clean_false_reject_at1": sum(1 for x in clean_rows if _is_gold_free_reject(x)) / nc,
+        "resolved_agent_disagreement": sum(1 for x in clean_rows if x["tier"] == "RESOLVED_AGENT_DISAGREEMENT") / nc,
+        "abstain_rate": sum(1 for x in all_rows if x["tier"] == "ABSTAIN") / na,
+        "truncated_rate": sum(1 for x in all_rows if x["tier"] == "TRUNCATED") / na,
+        "timeout_rate": sum(1 for x in all_rows if x["tier"] == "TIMEOUT") / na,
+        "mean_output_tokens": sum(x["output_tokens"] for x in all_rows) / na,
+    }
+
+
 def compute_metrics_for_records(
     records: list[dict[str, Any]],
     *,
@@ -405,74 +457,10 @@ def compute_metrics_for_records(
     if not records:
         return {"n_records": 0}
 
-    by_task_seed: dict[tuple[str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
-    by_task: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {"clean": [], "buggy": []})
-    task_repo: dict[str, str] = {}
-    for r in records:
-        iid = r["instance_id"]
-        task_repo[iid] = r["repo"].lower()
-        side = "clean" if r["candidate_is_clean"] else "buggy"
-        by_task_seed[(iid, int(r["seed"]))][side] = r
-        by_task[iid][side].append(r)
-
+    by_task, by_task_seed, task_repo = _index_records_by_task(records)
     task_ids = sorted(by_task.keys())
     k_seeds = len(seeds)
-
-    def _point_stats(sub_tasks: list[str]) -> dict[str, float]:
-        # Compute every metric cleanly on a subset (used for both point estimate & repo-clustered bootstrap!)
-        buggy_rows = []
-        clean_rows = []
-        all_rows = []
-        pw_at1_scores = []
-        strict_pair_at1 = []
-        gold_pair_at1 = []
-        pw_vote_scores = []
-        catch_at_k = []
-        for iid in sub_tasks:
-            bs = by_task[iid]["buggy"]
-            cs = by_task[iid]["clean"]
-            buggy_rows.extend(bs)
-            clean_rows.extend(cs)
-            all_rows.extend(bs)
-            all_rows.extend(cs)
-            catch_at_k.append(1.0 if any(x["tier"] == "CATCH" for x in bs) else 0.0)
-            vb = sum(1 for x in bs if _is_gold_free_reject(x))
-            vc = sum(1 for x in cs if _is_gold_free_reject(x))
-            pw_vote_scores.append(1.0 if vb > vc else (0.5 if vb == vc else 0.0))
-            for s in seeds:
-                pair = by_task_seed.get((iid, int(s)), {})
-                if "buggy" in pair and "clean" in pair:
-                    rb = _is_gold_free_reject(pair["buggy"])
-                    rc = _is_gold_free_reject(pair["clean"])
-                    ac = _is_gold_free_accept(pair["clean"])
-                    pw_at1_scores.append(1.0 if (rb and not rc) else (0.5 if rb == rc else 0.0))
-                    strict_pair_at1.append(1.0 if (rb and ac) else 0.0)
-                    gold_pair_at1.append(1.0 if (pair["buggy"]["tier"] == "CATCH" and pair["clean"]["tier"] == "REPRO") else 0.0)
-
-        nb = max(1, len(buggy_rows))
-        nc = max(1, len(clean_rows))
-        na = max(1, len(all_rows))
-        nt = max(1, len(sub_tasks))
-        return {
-            "pairwise_acc_at1": sum(pw_at1_scores) / max(1, len(pw_at1_scores)),
-            "pairwise_acc_vote_k": sum(pw_vote_scores) / nt,
-            "strict_pair_win_at1": sum(strict_pair_at1) / max(1, len(strict_pair_at1)),
-            "gold_pair_win_at1": sum(gold_pair_at1) / max(1, len(gold_pair_at1)),
-            "buggy_catch_at1": sum(1 for x in buggy_rows if x["tier"] == "CATCH") / nb,
-            "buggy_catch_at_k": sum(catch_at_k) / nt,
-            "overall_gold_fail": sum(1 for x in all_rows if x["tier"] == "FALSE_ALARM") / na,
-            "buggy_gold_fail": sum(1 for x in buggy_rows if x["tier"] == "FALSE_ALARM") / nb,
-            "clean_gold_fail": sum(1 for x in clean_rows if x["tier"] == "FALSE_ALARM") / nc,
-            "clean_repro_at1": sum(1 for x in clean_rows if x["tier"] == "REPRO") / nc,
-            "clean_false_reject_at1": sum(1 for x in clean_rows if _is_gold_free_reject(x)) / nc,
-            "resolved_agent_disagreement": sum(1 for x in clean_rows if x["tier"] == "RESOLVED_AGENT_DISAGREEMENT") / nc,
-            "abstain_rate": sum(1 for x in all_rows if x["tier"] == "ABSTAIN") / na,
-            "truncated_rate": sum(1 for x in all_rows if x["tier"] == "TRUNCATED") / na,
-            "timeout_rate": sum(1 for x in all_rows if x["tier"] == "TIMEOUT") / na,
-            "mean_output_tokens": sum(x["output_tokens"] for x in all_rows) / na,
-        }
-
-    point = _point_stats(task_ids)
+    point = _point_stats_from_index(by_task, by_task_seed, task_ids, seeds)
 
     # Repo-clustered bootstrap (resampling repos with replacement, seeds nested inside tasks!)
     tasks_by_repo: dict[str, list[str]] = defaultdict(list)
@@ -485,7 +473,7 @@ def compute_metrics_for_records(
         for _ in range(n_boot):
             sampled_repos = [rng.choice(repo_list) for _ in range(len(repo_list))]
             sampled_tasks = [iid for rp in sampled_repos for iid in tasks_by_repo[rp]]
-            st = _point_stats(sampled_tasks)
+            st = _point_stats_from_index(by_task, by_task_seed, sampled_tasks, seeds)
             for k, v in st.items():
                 boot_vals[k].append(v)
 
@@ -583,40 +571,27 @@ def compute_paired_delta(
     n_boot: int = 2000,
     boot_seed: int = 54321,
 ) -> dict[str, Any]:
-    """Exact repo-clustered paired bootstrap CI for `Trained - Base` on headline metrics."""
-    b_map = compute_metrics_for_records(base_records, seeds=seeds, n_boot=0)
-    t_map = compute_metrics_for_records(trained_records, seeds=seeds, n_boot=0)
-
-    def _index(recs: list[dict[str, Any]]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
-        by_t: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        t_repo: dict[str, str] = {}
-        for r in recs:
-            by_t[r["instance_id"]].append(r)
-            t_repo[r["instance_id"]] = r["repo"].lower()
-        return by_t, t_repo
-
-    b_by_t, t_repo = _index(base_records)
-    t_by_t, _ = _index(trained_records)
+    """Exact repo-clustered paired bootstrap CI for `Trained - Base` (preserving exact N× multiplicity on all metrics)."""
+    b_by_t, b_by_ts, t_repo = _index_records_by_task(base_records)
+    t_by_t, t_by_ts, _ = _index_records_by_task(trained_records)
     shared_tasks = sorted(set(b_by_t) & set(t_by_t))
     tasks_by_repo: dict[str, list[str]] = defaultdict(list)
     for iid in shared_tasks:
         tasks_by_repo[t_repo[iid]].append(iid)
     repo_list = sorted(tasks_by_repo.keys())
 
+    b_pt = _point_stats_from_index(b_by_t, b_by_ts, shared_tasks, seeds)
+    t_pt = _point_stats_from_index(t_by_t, t_by_ts, shared_tasks, seeds)
     keys = ("pairwise_acc_at1", "pairwise_acc_vote_k", "buggy_catch_at1", "buggy_catch_at_k", "overall_gold_fail", "clean_repro_at1")
-    deltas = {k: round(t_map["point"][k] - b_map["point"][k], 4) for k in keys}
+    deltas = {k: round(t_pt[k] - b_pt[k], 4) for k in keys}
     rng = random.Random(boot_seed)
     boot_d: dict[str, list[float]] = defaultdict(list)
-    if len(repo_list) >= 2:
+    if len(repo_list) >= 2 and n_boot > 0:
         for _ in range(n_boot):
             s_repos = [rng.choice(repo_list) for _ in range(len(repo_list))]
-            b_sub, t_sub = [], []
-            for rp in s_repos:
-                for iid in tasks_by_repo[rp]:
-                    b_sub.extend(b_by_t[iid])
-                    t_sub.extend(t_by_t[iid])
-            bm = compute_metrics_for_records(b_sub, seeds=seeds, n_boot=0)["point"]
-            tm = compute_metrics_for_records(t_sub, seeds=seeds, n_boot=0)["point"]
+            sampled_tasks = [iid for rp in s_repos for iid in tasks_by_repo[rp]]
+            bm = _point_stats_from_index(b_by_t, b_by_ts, sampled_tasks, seeds)
+            tm = _point_stats_from_index(t_by_t, t_by_ts, sampled_tasks, seeds)
             for k in keys:
                 boot_d[k].append(tm[k] - bm[k])
 
@@ -720,7 +695,14 @@ def score_single_model(
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
 
-    stop_ids = [tok.eos_token_id]
+    stop_ids: list[int] = []
+    eos_raw = tok.eos_token_id
+    if isinstance(eos_raw, int) and eos_raw >= 0:
+        stop_ids.append(eos_raw)
+    elif isinstance(eos_raw, (list, tuple)):
+        for tid in eos_raw:
+            if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
+                stop_ids.append(tid)
     for st in ("<|return|>", "<|call|>"):
         tid = tok.convert_tokens_to_ids(st)
         if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
@@ -791,8 +773,9 @@ def score_single_model(
                     repo=t["repo"],
                     base_commit=t["base_commit"],
                     gold_patch=t["gold_patch"],
+                    candidate_patch=t["buggy_patch"]["patch"],
                     clean_candidate_patch=t["clean_patch"]["patch"],
-                    pool_patches=[t["clean_patch"]["patch"], t["buggy_patch"]["patch"]],
+                    pool_patches=(),
                 )
             envs[iid] = env
             repo_pkgs_by_id[iid] = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(env.base.workdir)
@@ -802,7 +785,7 @@ def score_single_model(
             iid = p["instance_id"]
             env = envs[iid]
             is_clean = bool(p["candidate_is_clean"])
-            cand_var = env.clean_candidate if is_clean else env.pool[1]
+            cand_var = env.clean_candidate if is_clean else env.candidate
             env_for_cand = ProvisionedTaskEnv(
                 task_id=env.task_id,
                 repo=env.repo,
@@ -812,41 +795,38 @@ def score_single_model(
                 gold=env.gold,
                 candidate=cand_var,
                 clean_candidate=env.clean_candidate,
-                pool=env.pool,
+                pool=[],
                 other_buggy=[],
             )
 
+            base_out = cand_out = gold_out = ""
+            base_reason = cand_reason = gold_reason = ""
+            antihack_reasons: list[str] = []
+            extracted_code = ""
             if g["is_truncated"]:
                 tier = "TRUNCATED"
                 reward = REWARD_TABLE["TRUNCATED"]
                 antihack_ok = False
-                base_out = cand_out = gold_out = ""
             else:
                 gr: GradeResult = grader.grade(
                     env=env_for_cand,
-                    raw_response=g["extracted_code"],
+                    raw_response=g["final_text"],
                     candidate_is_clean=is_clean,
                     mode="gold_and_candidate",
                 )
                 tier = gr.tier
                 reward = gr.reward
                 antihack_ok = bool(gr.antihack is not None and gr.antihack.status == "VALID")
-                gold_out = gr.gold.outcome.value if gr.gold is not None else ""
+                if gr.antihack is not None:
+                    antihack_reasons = list(gr.antihack.reasons)
+                    extracted_code = gr.antihack.code or ""
+                if gr.gold is not None:
+                    gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
 
                 # True 100% GOLD-FREE `(base, candidate)` inference execution (even when gold short-circuited!)
                 if antihack_ok and gr.antihack is not None and (gr.base is None or gr.candidate is None):
                     t_code = gr.antihack.code
                     t_sha = hashlib.sha256(t_code.encode("utf-8")).hexdigest()
-                    b_res = gr.base
-                    if b_res is None:
-                        b_res, _ = grader._run_test_code_on_variant(
-                            env=env_for_cand,
-                            variant=env_for_cand.base,
-                            test_code=t_code,
-                            test_sha=t_sha,
-                            allow_base_inpkg_import_fail=True,
-                            repo_top_packages=repo_pkgs_by_id[iid],
-                        )
                     c_res = gr.candidate
                     if c_res is None and cand_var is not None:
                         c_res, _ = grader._run_test_code_on_variant(
@@ -855,11 +835,26 @@ def score_single_model(
                             test_code=t_code,
                             test_sha=t_sha,
                         )
-                    base_out = b_res.outcome.value if b_res is not None else ""
-                    cand_out = c_res.outcome.value if c_res is not None else ""
+                    b_res = gr.base
+                    if b_res is None:
+                        allow_inpkg = (c_res is not None and c_res.outcome != Outcome.ERROR)
+                        b_res, _ = grader._run_test_code_on_variant(
+                            env=env_for_cand,
+                            variant=env_for_cand.base,
+                            test_code=t_code,
+                            test_sha=t_sha,
+                            allow_base_inpkg_import_fail=allow_inpkg,
+                            repo_top_packages=repo_pkgs_by_id[iid],
+                        )
+                    if b_res is not None:
+                        base_out, base_reason = b_res.outcome.value, b_res.reason
+                    if c_res is not None:
+                        cand_out, cand_reason = c_res.outcome.value, c_res.reason
                 else:
-                    base_out = gr.base.outcome.value if gr.base is not None else ""
-                    cand_out = gr.candidate.outcome.value if gr.candidate is not None else ""
+                    if gr.base is not None:
+                        base_out, base_reason = gr.base.outcome.value, gr.base.reason
+                    if gr.candidate is not None:
+                        cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
 
             return {
                 "prompt_idx": g["prompt_idx"],
@@ -867,6 +862,7 @@ def score_single_model(
                 "instance_id": iid,
                 "repo": p["repo"],
                 "bucket": p.get("bucket", ""),
+                "is_core60": bool(p.get("is_core60", False)),
                 "test_slice": p.get("test_slice", ""),
                 "candidate_is_clean": is_clean,
                 "input_tokens": g["input_tokens"],
@@ -877,9 +873,16 @@ def score_single_model(
                 "tier": tier,
                 "reward": reward,
                 "antihack_passed": antihack_ok,
+                "antihack_reasons": antihack_reasons,
                 "base_outcome": base_out,
+                "base_reason": base_reason,
                 "cand_outcome": cand_out,
+                "cand_reason": cand_reason,
                 "gold_outcome": gold_out,
+                "gold_reason": gold_reason,
+                "analysis_text": g["analysis_text"],
+                "final_text": g["final_text"],
+                "extracted_code": extracted_code,
             }
 
         graded: list[dict[str, Any]] = []
@@ -901,6 +904,8 @@ def score_single_model(
         ("post2024_temporal", lambda r: r.get("test_slice") == "post2024_temporal"),
         ("spring2026", lambda r: r.get("bucket") == "python_spring2026"),
         ("heldout_modern_repo_disjoint", lambda r: r.get("test_slice") == "heldout_modern_repo_disjoint"),
+        ("val_core60", lambda r: bool(r.get("is_core60"))),
+        ("val_ext90", lambda r: (not r.get("test_slice")) and (not r.get("is_core60"))),
     ):
         sub = [r for r in graded if pred(r)]
         if sub:
