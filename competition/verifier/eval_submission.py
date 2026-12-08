@@ -619,7 +619,7 @@ def load_eval_bundle(
     if local_dir:
         ld = Path(local_dir)
         tasks = [json.loads(ln) for ln in (ld / f"{split_prefix}_tasks.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-        arm_tag = "diff" if arm == "diff_issue_first" else "none"
+        arm_tag = "diff" if arm == "diff_issue_first" else arm
         prompts = [json.loads(ln) for ln in (ld / f"{split_prefix}_prompts_{arm_tag}.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         if limit_tasks is not None:
             tasks = tasks[:limit_tasks]
@@ -964,7 +964,7 @@ def main() -> None:
     ap.add_argument("--dataset", type=str, default="", help="Public Hugging Face Eval dataset repo ID.")
     ap.add_argument("--local-dir", type=str, default="", help="Local `splits_v2` directory (offline alternative to --dataset).")
     ap.add_argument("--split-prefix", type=str, default="test", choices=("test", "val"), help="Split prefix when using --local-dir.")
-    ap.add_argument("--arm", type=str, default="diff_issue_first", choices=("diff_issue_first", "none"))
+    ap.add_argument("--arm", type=str, default="diff_issue_first", choices=("diff_issue_first", "none", "pre_plus_diff", "post_no_diff"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     ap.add_argument("--batch-size", type=int, default=48)
     ap.add_argument("--prefill-chunk", type=int, default=4)
