@@ -463,7 +463,11 @@ def train_offline_grpo_b200(
     kl_beta: float = 0.04,
     advantage_method: str = "z_norm",
     loss_type: str = "grpo",
-    learning_rate: float = 5e-6,
+    pg_formulation: str = "reinforce",
+    min_log_prob: float = -3.0,
+    initial_min_log_prob: float = 0.0,
+    best_completion_emphasis: float = 0.0,
+    learning_rate: float = 1e-5,
     num_train_epochs: float = 1.0,
     grad_accum: int = 8,
     max_prompt_length: int = 24576,
@@ -480,6 +484,9 @@ def train_offline_grpo_b200(
     local_ckpt = Path(f"/tmp/ckpt_grpo_{run_tag}")
     if local_ckpt.exists():
         shutil.rmtree(local_ckpt)
+
+    init_mlp_line = f"initial_min_log_prob: {initial_min_log_prob}\n" if initial_min_log_prob < 0.0 else ""
+    bce_line = f"best_completion_emphasis: {best_completion_emphasis}\n" if best_completion_emphasis > 1.0 else ""
 
     cfg_yaml = f"""
 model_name_or_path: {init_model_path}
@@ -508,9 +515,10 @@ force_chat_template: true
 
 advantage_method: {advantage_method}
 loss_type: {loss_type}
+policy_gradient_formulation: {pg_formulation}
 kl_beta: {kl_beta}
-initial_min_log_prob: -0.5
-drop_degenerate_groups: true
+min_log_prob: {min_log_prob}
+{init_mlp_line}{bce_line}drop_degenerate_groups: true
 use_chunked_grpo_logprobs: true
 
 max_prompt_length: {max_prompt_length}
@@ -589,6 +597,10 @@ def main(
     kl_beta: float = 0.04,
     loss_type: str = "grpo",
     advantage_method: str = "z_norm",
+    pg_formulation: str = "reinforce",
+    min_log_prob: float = -3.0,
+    initial_min_log_prob: float = 0.0,
+    best_completion_emphasis: float = 0.0,
     k: int = 12,
 ) -> None:
     if action == "sft":
@@ -614,6 +626,10 @@ def main(
             kl_beta=kl_beta,
             advantage_method=advantage_method,
             loss_type=loss_type,
+            pg_formulation=pg_formulation,
+            min_log_prob=min_log_prob,
+            initial_min_log_prob=initial_min_log_prob,
+            best_completion_emphasis=best_completion_emphasis,
             learning_rate=lr,
             num_train_epochs=epochs,
         )
