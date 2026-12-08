@@ -230,8 +230,7 @@ lora_target_modules:
   - down_proj
 merge_expert_lora_on_save: true
 
-dataset:
-  - {baked_dir}
+dataset: {baked_dir}
 conversation_field: messages
 chat_template: {harmony_tpl_path}
 force_chat_template: true
@@ -249,7 +248,7 @@ num_train_epochs: {num_train_epochs}
 learning_rate: {learning_rate}
 weight_decay: 0.01
 lr_scheduler_type: cosine
-warmup_ratio: 0.05
+warmup_steps: 5
 logging_steps: 1
 save_strategy: epoch
 save_total_limit: 1
