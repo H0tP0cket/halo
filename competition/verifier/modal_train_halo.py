@@ -462,7 +462,7 @@ def train_offline_grpo_b200(
     run_tag: str,
     kl_beta: float = 0.04,
     advantage_method: str = "z_norm",
-    loss_type: str = "dapo",
+    loss_type: str = "grpo",
     learning_rate: float = 5e-6,
     num_train_epochs: float = 1.0,
     grad_accum: int = 8,
@@ -510,6 +510,8 @@ advantage_method: {advantage_method}
 loss_type: {loss_type}
 kl_beta: {kl_beta}
 initial_min_log_prob: -0.5
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
 
 max_prompt_length: {max_prompt_length}
 max_completion_length: {max_completion_length}
@@ -585,6 +587,8 @@ def main(
     lr: float = 5e-5,
     epochs: float = 2.0,
     kl_beta: float = 0.04,
+    loss_type: str = "grpo",
+    advantage_method: str = "z_norm",
     k: int = 12,
 ) -> None:
     if action == "sft":
@@ -608,6 +612,8 @@ def main(
             init_model_path=model_path,
             run_tag=run_tag,
             kl_beta=kl_beta,
+            advantage_method=advantage_method,
+            loss_type=loss_type,
             learning_rate=lr,
             num_train_epochs=epochs,
         )
