@@ -69,12 +69,12 @@ def run_probe(prompts_32: list[dict[str, Any]]) -> dict[str, Any]:
     for mode_name, force_py_only in (("linux_unshare_rn", False), ("python_sitecustomize_only", True)):
         prov = EnvProvisioner(python_bin=sys.executable)
         if force_py_only:
-            prov._os_backend = "python_sitecustomize_only"
+            prov._net_backend = "python_sitecustomize_only"
         sent = run_five_sentinels(prov)
         sentinel_parity[mode_name] = {
-            "backend": prov.os_backend,
+            "backend": prov._net_backend,
             "all_passed": sent["all_passed"],
-            "sentinels": {k: v["tier"] for k, v in sent["sentinels"].items()},
+            "sentinels": {k: v.get("actual_tier") for k, v in sent["sentinels"].items()},
         }
     print(f"[SENTINELS] {json.dumps(sentinel_parity)}", flush=True)
 
@@ -129,7 +129,7 @@ def run_probe(prompts_32: list[dict[str, Any]]) -> dict[str, Any]:
     sorted_prompts = [rendered_all[i] for i in order]
 
     speed_bench: dict[str, Any] = {}
-    for bs in (8, 16):
+    for bs in (8, 16, 32):
         t_b0 = time.monotonic()
         total_in = 0
         total_out = 0
