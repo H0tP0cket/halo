@@ -19,6 +19,7 @@ import errno
 import fcntl
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -78,6 +79,8 @@ def _call_chat_completion(
     timeout_sec: int,
     per_run_guard_usd: float,
     max_retries: int = 5,
+    use_max_completion_tokens: bool = False,
+    omit_sampling_params: bool = False,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     is_openrouter = "openrouter.ai" in base_url.lower()
@@ -87,10 +90,14 @@ def _call_chat_completion(
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_content},
         ],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
     }
+    if use_max_completion_tokens:
+        body["max_completion_tokens"] = max_tokens
+    else:
+        body["max_tokens"] = max_tokens
+    if not omit_sampling_params:
+        body["temperature"] = temperature
+        body["top_p"] = top_p
     if reasoning_max_tokens is not None:
         if not is_openrouter:
             raise ValueError("--reasoning-max-tokens is only supported on OpenRouter endpoints")
@@ -125,7 +132,12 @@ def _call_chat_completion(
     last_err = ""
     prior_failed_sent = 0
     prior_failed_wc = 0.0
-    for attempt in range(max_retries):
+    sent_attempts = 0
+    rl_attempts = 0
+    max_rl_retries = 60
+    total_attempts = 0
+    while sent_attempts < max_retries:
+        total_attempts += 1
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
         t0 = time.monotonic()
         try:
@@ -134,34 +146,59 @@ def _call_chat_completion(
             elapsed = round(time.monotonic() - t0, 2)
             data = json.loads(raw)
             if not isinstance(data, dict) or data.get("error") is not None:
+                sent_attempts += 1
                 prior_failed_sent += 1
                 prior_failed_wc += per_run_guard_usd
                 last_err = f"HTTP200_ERROR: {str(data.get('error') if isinstance(data, dict) else raw)[:260]}"
-                time.sleep(min(25.0, 2.0 * (2 ** attempt)))
+                time.sleep(min(25.0, 2.0 * (2 ** sent_attempts)))
                 continue
             choices = data.get("choices")
             if not isinstance(choices, list) or not choices:
+                sent_attempts += 1
                 prior_failed_sent += 1
                 prior_failed_wc += per_run_guard_usd
                 last_err = f"HTTP200_EMPTY_CHOICES: {raw[:260]}"
-                time.sleep(min(25.0, 2.0 * (2 ** attempt)))
+                time.sleep(min(25.0, 2.0 * (2 ** sent_attempts)))
                 continue
             choice = choices[0] or {}
             msg = choice.get("message") or {}
             finish_reason = str(choice.get("finish_reason") or "")
-            content = str(msg.get("content") or "")
+            raw_content = msg.get("content")
             reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+            if isinstance(raw_content, list):
+                text_parts: list[str] = []
+                think_parts: list[str] = []
+                for blk in raw_content:
+                    if not isinstance(blk, dict):
+                        text_parts.append(str(blk))
+                        continue
+                    btype = str(blk.get("type") or "")
+                    if btype == "thinking":
+                        tval = blk.get("thinking")
+                        if isinstance(tval, list):
+                            think_parts.extend(str(x.get("text") or "") for x in tval if isinstance(x, dict))
+                        elif tval:
+                            think_parts.append(str(tval))
+                    elif blk.get("text"):
+                        text_parts.append(str(blk["text"]))
+                content = "\n".join(p for p in text_parts if p)
+                if not reasoning and think_parts:
+                    reasoning = "\n".join(p for p in think_parts if p)
+            else:
+                content = str(raw_content or "")
             if finish_reason in {"error", "content_filter"}:
+                sent_attempts += 1
                 prior_failed_sent += 1
                 prior_failed_wc += per_run_guard_usd
                 last_err = f"BAD_FINISH_REASON: {finish_reason}"
-                time.sleep(min(25.0, 2.0 * (2 ** attempt)))
+                time.sleep(min(25.0, 2.0 * (2 ** sent_attempts)))
                 continue
             if not content.strip() and finish_reason != "length":
+                sent_attempts += 1
                 prior_failed_sent += 1
                 prior_failed_wc += per_run_guard_usd
                 last_err = f"EMPTY_CONTENT(finish_reason={finish_reason!r})"
-                time.sleep(min(25.0, 2.0 * (2 ** attempt)))
+                time.sleep(min(25.0, 2.0 * (2 ** sent_attempts)))
                 continue
 
             usage = data.get("usage") or {}
@@ -180,7 +217,7 @@ def _call_chat_completion(
                 "provider": str(data.get("provider") or ""),
                 "served_model": str(data.get("model") or model),
                 "elapsed_sec": elapsed,
-                "attempts": attempt + 1,
+                "attempts": total_attempts,
                 "prior_failed_sent": prior_failed_sent,
                 "prior_failed_wc": prior_failed_wc,
                 "usage_unresolved": prior_failed_sent > 0,
@@ -211,15 +248,11 @@ def _call_chat_completion(
                     "provider": "",
                     "served_model": model,
                     "elapsed_sec": round(time.monotonic() - t0, 2),
-                    "attempts": attempt + 1,
+                    "attempts": total_attempts,
                     "prior_failed_sent": prior_failed_sent,
                     "prior_failed_wc": prior_failed_wc,
                     "usage_unresolved": prior_failed_sent > 0,
                 }
-            # 429/5xx: request reached provider; 5xx may have incurred usage -> Q55 worst-case
-            if code != 429:
-                prior_failed_sent += 1
-                prior_failed_wc += per_run_guard_usd
             retry_after = 0.0
             try:
                 ra = e.headers.get("Retry-After")
@@ -227,18 +260,30 @@ def _call_chat_completion(
                     retry_after = float(ra)
             except Exception:
                 pass
-            time.sleep(max(retry_after, min(30.0, 2.0 * (2 ** attempt))))
+            if code == 429:
+                rl_attempts += 1
+                if rl_attempts > max_rl_retries:
+                    break
+                base_sleep = min(35.0, 2.5 * (1.35 ** rl_attempts))
+                time.sleep(max(retry_after, base_sleep * random.uniform(0.75, 1.25)))
+            else:
+                sent_attempts += 1
+                prior_failed_sent += 1
+                prior_failed_wc += per_run_guard_usd
+                time.sleep(max(retry_after, min(30.0, 2.0 * (2 ** sent_attempts))))
         except urllib.error.URLError as e:
             last_err = f"URLError: {e}"
+            sent_attempts += 1
             if not _is_proven_not_sent_urlerror(e):
                 prior_failed_sent += 1
                 prior_failed_wc += per_run_guard_usd
-            time.sleep(min(20.0, 1.5 * (2 ** attempt)))
+            time.sleep(min(20.0, 1.5 * (2 ** sent_attempts)))
         except Exception as e:
+            sent_attempts += 1
             prior_failed_sent += 1
             prior_failed_wc += per_run_guard_usd
             last_err = f"{type(e).__name__}: {e}"
-            time.sleep(min(20.0, 2.0 * (2 ** attempt)))
+            time.sleep(min(20.0, 2.0 * (2 ** sent_attempts)))
 
     return {
         "ok": False,
@@ -256,7 +301,7 @@ def _call_chat_completion(
         "provider": "",
         "served_model": model,
         "elapsed_sec": 0.0,
-        "attempts": max_retries,
+        "attempts": total_attempts,
         "prior_failed_sent": prior_failed_sent,
         "prior_failed_wc": prior_failed_wc,
         "usage_unresolved": prior_failed_sent > 0,
@@ -320,6 +365,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--timeout-sec", type=int, default=240)
     ap.add_argument("--limit-prompts", type=int, default=None)
+    ap.add_argument("--use-max-completion-tokens", action="store_true")
+    ap.add_argument("--omit-sampling-params", action="store_true")
     ap.add_argument("--execute", action="store_true")
     args = ap.parse_args()
 
@@ -433,6 +480,8 @@ def main() -> None:
             max_price_out=args.max_price_out,
             timeout_sec=args.timeout_sec,
             per_run_guard_usd=args.per_run_guard_usd,
+            use_max_completion_tokens=args.use_max_completion_tokens,
+            omit_sampling_params=args.omit_sampling_params,
         )
 
         known_cost = 0.0

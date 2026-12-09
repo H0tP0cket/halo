@@ -40,16 +40,16 @@ from typing import Any
 
 # Allow running directly as `python competition/verifier/eval_submission.py` from repo root
 _THIS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _THIS_DIR.parents[1]
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from harness import REWARD_TABLE  # noqa: E402
 from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv  # noqa: E402
 from harness.grader import ExecutionCache, GradeResult, Outcome, VerifierGrader  # noqa: E402
+from harness.harmony_prompt import VERIFIER_HARMONY_TEMPLATE_PATH, render_verifier_prompt  # noqa: E402
 from harness.patch_utils import collect_repo_top_level_packages  # noqa: E402
 
-HARMONY_TEMPLATE_PATH = _REPO_ROOT / "jinja-templates" / "gpt-oss" / "gpt-oss-harmony.jinja"
+HARMONY_TEMPLATE_PATH = VERIFIER_HARMONY_TEMPLATE_PATH
 _HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
 _HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
 
@@ -610,8 +610,12 @@ def load_eval_bundle(
     split_prefix: str = "test",
     arm: str = "diff_issue_first",
     limit_tasks: int | None = None,
+    snapshot_dir: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, bytes]]:
-    """Load task rows, prompt rows, and offline `.tar.gz` repo snapshots from local dir or HF Hub."""
+    """Load task rows, prompt rows, and offline `.tar.gz` repo snapshots from local dir or HF Hub.
+
+    Snapshots are read from `snapshot_dir` when given, else from `local_dir`.
+    """
     tasks: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []
     snapshots: dict[str, bytes] = {}
@@ -625,8 +629,9 @@ def load_eval_bundle(
             tasks = tasks[:limit_tasks]
             keep_ids = {t["instance_id"] for t in tasks}
             prompts = [p for p in prompts if p["instance_id"] in keep_ids]
-        snap_root = ld / "test_snapshots"
-        snap_all = ld / "snapshots_all"
+        snap_base = Path(snapshot_dir) if snapshot_dir else ld
+        snap_root = snap_base / "test_snapshots"
+        snap_all = snap_base / "snapshots_all"
         for t in tasks:
             iid = t["instance_id"]
             p1 = snap_root / f"{iid}.tar.gz"
@@ -884,12 +889,7 @@ def score_single_model(
             stop_ids.append(tid)
 
     rendered = [
-        tok.apply_chat_template(
-            [{"role": "system", "content": p["system_content"]}, {"role": "user", "content": p["user_content"]}],
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=reasoning_effort,
-        )
+        render_verifier_prompt(tok, p["system_content"], p["user_content"], reasoning_effort=reasoning_effort)
         for p in prompts
     ]
 

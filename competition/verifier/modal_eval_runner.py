@@ -53,6 +53,7 @@ def generate_eval_b200(
     reasoning_effort: str = "medium",
     limit_tasks: int | None = None,
     verify_greedy_parity: bool = False,
+    splits_name: str = "splits_v2",
 ) -> dict[str, Any]:
     """Run ONLY GPU generation on 1x B200, commit per seed to `/vol/evals/<run_tag>_gens.jsonl`, and exit."""
     import os
@@ -61,6 +62,7 @@ def generate_eval_b200(
 
     sys.path.insert(0, "/workspace/competition/verifier")
     import eval_submission as es
+    from harness.harmony_prompt import render_verifier_prompt
 
     vol.reload()
     t_start = time.monotonic()
@@ -71,7 +73,8 @@ def generate_eval_b200(
 
     use_seeds = [int(s) for s in (seeds or [42, 43, 44])]
     tasks, prompts, _ = es.load_eval_bundle(
-        local_dir="/vol/splits_v2",
+        local_dir=f"/vol/{splits_name}",
+        snapshot_dir="/vol/splits_v2",
         hf_dataset=None,
         split_prefix=split_prefix,
         arm=arm,
@@ -137,12 +140,7 @@ def generate_eval_b200(
             stop_ids.append(tid)
 
     rendered = [
-        tok.apply_chat_template(
-            [{"role": "system", "content": p["system_content"]}, {"role": "user", "content": p["user_content"]}],
-            tokenize=False,
-            add_generation_prompt=True,
-            reasoning_effort=reasoning_effort,
-        )
+        render_verifier_prompt(tok, p["system_content"], p["user_content"], reasoning_effort=reasoning_effort)
         for p in prompts
     ]
 
@@ -249,6 +247,7 @@ def grade_eval_cpu_shard(
     arm: str = "diff_issue_first",
     seeds: list[int] | None = None,
     grade_workers: int = 8,
+    splits_name: str = "splits_v2",
 ) -> dict[str, Any]:
     """Grade one shard of tasks on cheap CPU-only Modal containers using exact `eval_submission.py` grader."""
     sys.path.insert(0, "/workspace/competition/verifier")
@@ -260,7 +259,8 @@ def grade_eval_cpu_shard(
     seed_set = {int(s) for s in (seeds or [42, 43, 44])}
 
     all_tasks, all_prompts, _ = es.load_eval_bundle(
-        local_dir="/vol/splits_v2",
+        local_dir=f"/vol/{splits_name}",
+        snapshot_dir="/vol/splits_v2",
         hf_dataset=None,
         split_prefix=split_prefix,
         arm=arm,
@@ -315,6 +315,7 @@ def main(
     n_grade_shards: int = 16,
     verify_greedy_parity: bool = False,
     grade_only: bool = False,
+    splits_name: str = "splits_v2",
 ) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import eval_submission as es
@@ -324,7 +325,7 @@ def main(
 
     # Phase 1: B200 GPU generation ONLY (commits per seed and exits GPU immediately)
     if grade_only:
-        local_tasks_p = Path.home() / ".halo_verifier_runs" / "splits_v2" / f"{split_prefix}_tasks.jsonl"
+        local_tasks_p = Path.home() / ".halo_verifier_runs" / splits_name / f"{split_prefix}_tasks.jsonl"
         all_t = [json.loads(ln) for ln in local_tasks_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if limit_tasks > 0:
             all_t = all_t[:limit_tasks]
@@ -350,6 +351,7 @@ def main(
             reasoning_effort=reasoning_effort,
             limit_tasks=limit_tasks if limit_tasks > 0 else None,
             verify_greedy_parity=verify_greedy_parity,
+            splits_name=splits_name,
         )
     task_ids = list(gen_meta["task_ids"])
     gens_vol_path = str(gen_meta["gens_vol_path"])
@@ -371,6 +373,7 @@ def main(
         [arm] * k_shards,
         [seed_list] * k_shards,
         [8] * k_shards,
+        [splits_name] * k_shards,
     ):
         all_records.extend(res["records"])
         if res.get("net_backend"):
@@ -391,6 +394,19 @@ def main(
         "arm": arm,
         "split_prefix": split_prefix,
         "seeds": seed_list,
+        "run_date_utc": time.strftime("%Y-%m-%d", time.gmtime()),
+        "prompt_set": splits_name,
+        # In a grade-only run these are this call's arguments, not proof of what produced the stored answers.
+        "generation_settings": {
+            "reasoning_effort": reasoning_effort,
+            "max_new_tokens": max_new_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "batch_size": batch_size,
+            "prefill_chunk": prefill_chunk,
+            "limit_tasks": limit_tasks,
+            "regraded_stored_answers": grade_only,
+        },
         "timing_sec": {
             "load": gen_meta.get("load_sec", 0.0),
             "generate": gen_meta.get("gen_sec", 0.0),

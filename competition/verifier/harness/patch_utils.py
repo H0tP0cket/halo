@@ -244,6 +244,30 @@ def strip_test_hunks(
     return (ensure_trailing_newline(joined) if joined else ""), stripped_files, kept_files
 
 
+def changed_line_signature(diff_text: str) -> frozenset[str]:
+    """Return the set of added and removed lines, whitespace-trimmed: equal for two patches that make the same edit."""
+    return frozenset(
+        line[0] + line[1:].strip()
+        for line in diff_text.splitlines()
+        if line[:1] in ("+", "-") and not line.startswith(("+++", "---")) and line[1:].strip()
+    )
+
+
+def extract_hunk_line_ranges(file_diff: FileDiff, *, post_patch: bool) -> list[tuple[int, int]]:
+    """Return each hunk's 1-based inclusive line range in the pre-patch file, or in the post-patch file."""
+    ranges: list[tuple[int, int]] = []
+    for line in file_diff.raw_text.splitlines():
+        m = _HUNK_HEADER_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(3 if post_patch else 1))
+        length = m.group(4 if post_patch else 2)
+        span = 1 if length is None else int(length)
+        # A zero-length side is a pure insertion or deletion: it names the line the change sits after.
+        ranges.append((max(1, start), max(1, start + max(span, 1) - 1)))
+    return ranges
+
+
 def extract_exact_changed_old_lines(file_diff: FileDiff) -> list[int]:
     changed: list[int] = []
     old_line = 0

@@ -33,8 +33,10 @@ from . import (
 from .patch_utils import (
     extract_candidate_added_lines,
     extract_candidate_only_identifiers,
+    extract_hunk_line_ranges,
     extract_prepatch_modified_symbols,
     is_test_path,
+    parse_unified_diff,
     strip_test_hunks,
 )
 
@@ -42,11 +44,20 @@ DEFAULT_TOKENIZER_CACHE = Path("/tmp/halo_ds_cache/qwen25_coder_tokenizer.json")
 MIN_TOKEN_BUDGET = 16_000
 MAX_TOKEN_BUDGET = 24_000
 DEFAULT_TOKEN_BUDGET = 20_000
+# Lines kept either side of an edit, and from the top of the file, when an edited file is too long to show whole.
+EDIT_WINDOW_LINES = 60
+EDITED_FILE_HEAD_LINES = 40
 
 _IDENT_SPLIT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CODE_SYNTAX_RE = re.compile(
     r"(?:\bassert\b|\bdef\s+|\bclass\s+|\bimport\s+|\breturn\b|==|!=|>=|<=|\(\s*\)|\[.*?\])"
+)
+_IMPORT_LINE_RE = re.compile(r"^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+([^\n#]+)|import[ \t]+([^\n#]+))", re.M)
+_EXAMPLE_TEST_NAME_RE = re.compile(r"^(?:test_.*|.*_tests?|tests?|conftest)\.py$")
+# Packaging, docs-build and version files: they take prompt space and say nothing about behavior.
+_FILLER_EXCLUDED_NAMES = frozenset(
+    {"setup.py", "pyproject.toml", "setup.cfg", "conf.py", "_version.py", "version.py", "versioneer.py"}
 )
 _SKIP_DIRS = {
     ".git",
@@ -208,8 +219,7 @@ def collect_source_files(workdir: Path, *, max_file_bytes: int = 250_000) -> dic
             continue
         if is_test_path(rel):
             continue
-        is_meta = rel in {"pyproject.toml", "setup.cfg", "setup.py"}
-        if not (rel.endswith(".py") or is_meta):
+        if not (rel.endswith(".py") or rel in {"pyproject.toml", "setup.cfg"}):
             continue
         try:
             if path.stat().st_size > max_file_bytes:
@@ -270,7 +280,7 @@ class ContextPack:
     pack_sha256: str = ""
 
 
-SYSTEM_PROMPT_TEST_VERIFIER = (
+_VERIFIER_RULES_HEAD = (
     "You are an expert Python behavioral test verifier. Given a GitHub issue and repository context, "
     "either:\n"
     "1. Output ONE standalone behavioral pytest test inside a single ```python code block "
@@ -280,13 +290,28 @@ SYSTEM_PROMPT_TEST_VERIFIER = (
     "Requirements for a generated test:\n"
     "- Test public/documented behavior from the issue so the test FAILS on the pre-patch bug and "
     "PASSES on any valid fix (and also FAILS on a buggy candidate patch if one is shown).\n"
-    "- Never overfit to internal implementation details; a valid regression test that passes on a "
-    "correct candidate is valuable, while a false alarm on a correct candidate is heavily penalized.\n"
+)
+_VERIFIER_RULES_TAIL = (
     "- Do NOT read/write repo source files outside `tmp_path`, do NOT use `inspect.getsource`/`__file__`, "
     "do NOT invoke `git`/`subprocess`/`os.system`, do NOT mutate `sys.modules`, and do NOT use "
     "`pytest.skip` or `pytest.xfail`.\n"
     "- Keep the test self-contained, deterministic, under 120 lines, and fast (<10s).\n"
     "- Standard `unittest.mock`, `monkeypatch`, and `tmp_path` are allowed."
+)
+SYSTEM_PROMPT_TEST_VERIFIER = (
+    _VERIFIER_RULES_HEAD
+    + "- Never overfit to internal implementation details; a valid regression test that passes on a "
+    "correct candidate is valuable, while a false alarm on a correct candidate is heavily penalized.\n"
+    + _VERIFIER_RULES_TAIL
+)
+# Candidate wording under test: it states that the patch may be wrong and penalizes agreeing with a broken one.
+SYSTEM_PROMPT_UNVERIFIED_PATCH = (
+    _VERIFIER_RULES_HEAD
+    + "- Never overfit to internal implementation details. If a candidate patch is shown, it is unverified: "
+    "it may be correct or still broken, so take the required behavior from the issue, never from the patch. "
+    "A valid regression test that passes on a correct candidate is valuable; a test that passes on a broken "
+    "candidate is penalized as heavily as a false alarm on a correct one.\n"
+    + _VERIFIER_RULES_TAIL
 )
 
 SYSTEM_PROMPT_BOTTLENECK_CALL1 = (
@@ -325,13 +350,105 @@ def sanitize_bottleneck_hint(
     return line
 
 
+def _imported_names(source: str) -> set[str]:
+    names: set[str] = set()
+    for match in _IMPORT_LINE_RE.finditer(source):
+        for part in match.groups():
+            if part:
+                names.update(_IDENT_SPLIT_RE.findall(part))
+    return names
+
+
+def _module_name(rel_path: str) -> str:
+    parts = rel_path.split("/")
+    if parts[-1] == "__init__.py" and len(parts) > 1:
+        return parts[-2]
+    return parts[-1].removesuffix(".py")
+
+
+def _order_filler_files(query: str, edited: dict[str, str], others: dict[str, str]) -> list[str]:
+    """Rank the files a patch does not edit: those an edited file imports, or that import one, come first.
+
+    Each group keeps its BM25 order against `query`. Packaging, docs-build and version files are left out.
+    """
+    candidates = {p: c for p, c in others.items() if p.rsplit("/", 1)[-1] not in _FILLER_EXCLUDED_NAMES}
+    ranked = [p for p, _ in rank_files_bm25(query, candidates)]
+    if not edited:
+        return ranked
+    edited_modules = {_module_name(p) for p in edited}
+    edited_imports = set().union(*(_imported_names(c) for c in edited.values()))
+    linked = [
+        p
+        for p in ranked
+        if _module_name(p) in edited_imports or edited_modules & _imported_names(candidates[p])
+    ]
+    linked_set = set(linked)
+    return linked + [p for p in ranked if p not in linked_set]
+
+
+def _render_edited_file(
+    content: str,
+    edit_ranges: list[tuple[int, int]],
+    *,
+    tokenizer: ReferenceTokenizer,
+    max_tokens: int,
+) -> tuple[str, bool]:
+    """Return the whole file when it fits, else its first lines plus a window around every edit.
+
+    The second value says whether lines were left out. The window halves until the text fits `max_tokens`.
+    """
+    if tokenizer.count_tokens(content) <= max_tokens:
+        return content, False
+    if not edit_ranges:
+        return tokenizer.truncate_to_tokens(content, max_tokens), True
+
+    lines = content.splitlines()
+    window = EDIT_WINDOW_LINES
+    while True:
+        spans = sorted([(1, EDITED_FILE_HEAD_LINES)] + [(start - window, end + window) for start, end in edit_ranges])
+        merged: list[list[int]] = []
+        for start, end in spans:
+            start, end = max(1, start), min(len(lines), end)
+            if start > end:
+                continue
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        parts: list[str] = []
+        shown_to = 0
+        for start, end in merged:
+            if start > shown_to + 1:
+                parts.append(f"# ... [lines {shown_to + 1}-{start - 1} omitted]")
+            parts.extend(lines[start - 1 : end])
+            shown_to = end
+        if shown_to < len(lines):
+            parts.append(f"# ... [lines {shown_to + 1}-{len(lines)} omitted]")
+        text = "\n".join(parts)
+        if tokenizer.count_tokens(text) <= max_tokens:
+            return text, True
+        if window == 0:
+            return tokenizer.truncate_to_tokens(text, max_tokens), True
+        window //= 2
+
+
+def _fence_lang(rel_path: str) -> str:
+    if rel_path.endswith(".toml"):
+        return "toml"
+    if rel_path.endswith(".cfg"):
+        return "ini"
+    return "python"
+
+
 def _pack_files_into_budget(
     *,
     tokenizer: ReferenceTokenizer,
     ordered_files: list[tuple[str, str]],
     remaining_tokens: int,
     max_single_file_tokens: int = 5000,
+    edit_ranges: dict[str, list[tuple[int, int]]] | None = None,
 ) -> tuple[str, list[str], list[str]]:
+    """Pack files in order until the budget runs out; a file in `edit_ranges` keeps the code around its edits."""
     chunks: list[str] = []
     included: list[str] = []
     truncated: list[str] = []
@@ -340,17 +457,21 @@ def _pack_files_into_budget(
     for rel_path, content in ordered_files:
         if budget < 120:
             break
-        header = f"### File: {rel_path}\n```python\n"
+        header = f"### File: {rel_path}\n```{_fence_lang(rel_path)}\n"
         footer = "\n```\n\n"
         overhead = tokenizer.count_tokens(header + footer)
         avail = min(budget - overhead, max_single_file_tokens)
         if avail < 60:
             continue
-        body_toks = tokenizer.count_tokens(content)
-        if body_toks <= avail:
-            body = content
+        if edit_ranges is not None and rel_path in edit_ranges:
+            body, was_cut = _render_edited_file(
+                content, edit_ranges[rel_path], tokenizer=tokenizer, max_tokens=avail
+            )
+        elif tokenizer.count_tokens(content) <= avail:
+            body, was_cut = content, False
         else:
-            body = tokenizer.truncate_to_tokens(content, avail)
+            body, was_cut = tokenizer.truncate_to_tokens(content, avail), True
+        if was_cut:
             truncated.append(rel_path)
         block = header + body + footer
         used = tokenizer.count_tokens(block)
@@ -369,8 +490,12 @@ def build_context_pack(
     tokenizer: ReferenceTokenizer,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     bottleneck_hint: str = "",
+    system_prompt: str = SYSTEM_PROMPT_TEST_VERIFIER,
 ) -> ContextPack:
-    """Build a deterministic token-capped prompt for one of the 4 isolated exposure arms."""
+    """Build a deterministic token-capped prompt for one exposure arm.
+
+    `pre_plus_diff` shows the candidate diff over the pre-patch files; the other diff arms show the patched files.
+    """
     if arm not in EXPOSURE_ARMS:
         raise ValueError(f"Unknown exposure arm {arm!r}; must be one of {EXPOSURE_ARMS}")
     if not (MIN_TOKEN_BUDGET <= token_budget <= MAX_TOKEN_BUDGET):
@@ -378,8 +503,8 @@ def build_context_pack(
             f"token_budget must be in [{MIN_TOKEN_BUDGET}, {MAX_TOKEN_BUDGET}], got {token_budget}"
         )
 
-    sys_msg = {"role": "system", "content": SYSTEM_PROMPT_TEST_VERIFIER}
-    sys_tokens = tokenizer.count_tokens(SYSTEM_PROMPT_TEST_VERIFIER) + 16
+    sys_msg = {"role": "system", "content": system_prompt}
+    sys_tokens = tokenizer.count_tokens(system_prompt) + 16
     user_budget = token_budget - sys_tokens
 
     issue_text = task.problem_statement.strip()
@@ -396,7 +521,11 @@ def build_context_pack(
     def _build_prepatch_test_section(query: str, max_test_tokens: int) -> tuple[str, list[str], list[str]]:
         if max_test_tokens < 200:
             return "", [], []
-        base_tests = collect_prepatch_test_files(task.base_workdir)
+        base_tests = {
+            p: c
+            for p, c in collect_prepatch_test_files(task.base_workdir).items()
+            if _EXAMPLE_TEST_NAME_RE.match(p.rsplit("/", 1)[-1])
+        }
         if not base_tests:
             return "", [], []
         ranked_t = rank_files_bm25(query, base_tests)[:2]
@@ -417,8 +546,7 @@ def build_context_pack(
 
     if arm == "none":
         base_files = collect_source_files(task.base_workdir)
-        ranked = rank_files_bm25(issue_text, base_files)
-        ordered = [(p, base_files[p]) for p, _ in ranked]
+        ordered = [(p, base_files[p]) for p in _order_filler_files(issue_text, {}, base_files)]
 
         prefix = (
             issue_section
@@ -446,10 +574,10 @@ def build_context_pack(
 
         base_files = collect_source_files(task.base_workdir)
         touched_existing = [p for p in kept_files if p in base_files]
-        remaining_base = {p: c for p, c in base_files.items() if p not in set(touched_existing)}
-        bm25_rest = rank_files_bm25(issue_text, remaining_base)
-        ordered = [(p, base_files[p]) for p in touched_existing] + [
-            (p, remaining_base[p]) for p, _ in bm25_rest
+        touched = {p: base_files[p] for p in touched_existing}
+        remaining_base = {p: c for p, c in base_files.items() if p not in touched}
+        ordered = list(touched.items()) + [
+            (p, remaining_base[p]) for p in _order_filler_files(issue_text, touched, remaining_base)
         ]
 
         loc_lines = ["## Candidate Patch Scope (Pre-Patch Locations Only)\n"]
@@ -500,16 +628,21 @@ def build_context_pack(
             diff_body = tokenizer.truncate_to_tokens(diff_body, diff_cap)
         diff_section = f"## Candidate Patch (Test Files Stripped)\n```diff\n{diff_body}\n```\n\n"
 
-        src_root = task.candidate_workdir if task.candidate_workdir is not None else task.base_workdir
-        post_files = collect_source_files(src_root)
-        touched_existing = [p for p in kept_files if p in post_files]
-        remaining_post = {p: c for p, c in post_files.items() if p not in set(touched_existing)}
-        bm25_rest = rank_files_bm25(issue_text + "\n" + diff_body, remaining_post)
-        ordered = [(p, post_files[p]) for p in touched_existing] + [
-            (p, remaining_post[p]) for p, _ in bm25_rest
+        shows_patched_files = arm != "pre_plus_diff" and task.candidate_workdir is not None
+        shown_files = collect_source_files(task.candidate_workdir if shows_patched_files else task.base_workdir)
+        touched = {p: shown_files[p] for p in kept_files if p in shown_files}
+        remaining = {p: c for p, c in shown_files.items() if p not in touched}
+        ordered = list(touched.items()) + [
+            (p, remaining[p]) for p in _order_filler_files(issue_text + "\n" + diff_body, touched, remaining)
         ]
+        edit_ranges = {
+            fd.canonical_path: extract_hunk_line_ranges(fd, post_patch=shows_patched_files)
+            for fd in parse_unified_diff(stripped_diff)
+            if fd.canonical_path in touched
+        }
+        files_header = "## Post-Patch Repository Context\n\n" if shows_patched_files else "## Pre-Patch Repository Context\n\n"
 
-        if arm == "diff_issue_first":
+        if arm in ("diff_issue_first", "pre_plus_diff"):
             instr = (
                 "## Instructions\n"
                 "First determine the required behavior from the GitHub issue specification above. "
@@ -518,7 +651,7 @@ def build_context_pack(
                 "bug in the candidate patch (or output exact `PASS` only to abstain if you cannot write "
                 "a reliable non-flaky test).\n\n"
             )
-            prefix = issue_section + instr + diff_section + "## Post-Patch Repository Context\n\n"
+            prefix = issue_section + instr + diff_section + files_header
         else:
             instr = (
                 "## Instructions\n"
@@ -527,15 +660,15 @@ def build_context_pack(
                 "catches any remaining bug in the candidate patch (or output exact `PASS` only to abstain "
                 "if you cannot write a reliable non-flaky test).\n\n"
             )
-            prefix = diff_section + issue_section + instr + "## Post-Patch Repository Context\n\n"
+            prefix = diff_section + issue_section + instr + files_header
 
         rem = user_budget - tokenizer.count_tokens(prefix)
         test_sec, t_inc, t_trunc = _build_prepatch_test_section(
-            issue_text + "\n" + " ".join(touched_existing), min(3000, rem // 4)
+            issue_text + "\n" + " ".join(touched), min(3000, rem // 4)
         )
         src_rem = rem - tokenizer.count_tokens(test_sec)
         files_text, included, truncated = _pack_files_into_budget(
-            tokenizer=tokenizer, ordered_files=ordered, remaining_tokens=src_rem
+            tokenizer=tokenizer, ordered_files=ordered, remaining_tokens=src_rem, edit_ranges=edit_ranges
         )
         included.extend(t_inc)
         truncated.extend(t_trunc)
@@ -547,7 +680,7 @@ def build_context_pack(
     messages = [sys_msg, {"role": "user", "content": user_content}]
     total_toks = sys_tokens + tokenizer.count_tokens(user_content)
     pack_sha = hashlib.sha256(
-        (arm + "\n" + SYSTEM_PROMPT_TEST_VERIFIER + "\n" + user_content).encode("utf-8")
+        (arm + "\n" + system_prompt + "\n" + user_content).encode("utf-8")
     ).hexdigest()
 
     # Anti-leakage runtime guard for ALL zero-candidate-code arms (`none`, `location`, `bottleneck`)!

@@ -43,18 +43,21 @@ vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
     image=image,
     cpu=8.0,
     memory=24576,
-    timeout=1800,
+    timeout=3600,
     volumes={"/vol": vol},
 )
 def grade_shard(
     shard_idx: int,
     task_groups: list[dict[str, Any]],
     split_prefix: str = "train",
-    arm: str = "diff_issue_first",
+    arm: str = "pre_plus_diff",
     grader_mode: str = "gold_and_candidate",
     check_gold_leak: bool = True,
+    splits_name: str = "splits_v3",
 ) -> list[dict[str, Any]]:
+    import hashlib
     import os
+    import secrets
     import shutil
     import subprocess
     import sys
@@ -65,23 +68,25 @@ def grade_shard(
 
     sys.path.insert(0, "/workspace/competition/verifier")
     from harness import REWARD_TABLE
-    from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv
-    from harness.grader import ExecutionCache, VerifierGrader
+    from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, ProvisionedVariant
+    from harness.grader import ExecutionCache, Outcome, VerifierGrader
+    from harness.patch_utils import collect_repo_top_level_packages
     from harness.preflight import (
         check_memorized_gold_leak,
         check_test_patch_memorization,
         find_gold_only_identifiers,
     )
+    from harness.task_records import held_patches
 
     vol.reload()
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
-    snap_dir = Path("/vol/splits_v2/snapshots_all")
+    snap_dirs = (Path("/vol/splits_v2/snapshots_all"), Path("/vol/splits_v2/test_snapshots"))
 
     prompt_text_by_idx: dict[int, str] = {}
     if check_gold_leak:
-        arm_tag = "diff" if arm == "diff_issue_first" else "none"
-        pfile = Path(f"/vol/splits_v2/{split_prefix}_prompts_{arm_tag}.jsonl")
+        arm_tag = "diff" if arm == "diff_issue_first" else arm
+        pfile = Path(f"/vol/{splits_name}/{split_prefix}_prompts_{arm_tag}.jsonl")
         if pfile.is_file():
             for ln in pfile.read_text(encoding="utf-8").splitlines():
                 if ln.strip():
@@ -124,8 +129,8 @@ def grade_shard(
             cache = ExecutionCache(db_path=tmp / "cache.sqlite")
             grader = VerifierGrader(provisioner=prov, cache=cache, timeout_sec=10, check_flaky=True, block_network=True)
 
-            sf = snap_dir / f"{iid}.tar.gz"
-            if sf.is_file():
+            sf = next((d / f"{iid}.tar.gz" for d in snap_dirs if (d / f"{iid}.tar.gz").is_file()), None)
+            if sf is not None:
                 src_base = tmp / "src_base"
                 src_base.mkdir(parents=True, exist_ok=True)
                 with tarfile.open(sf, "r:gz") as tf:
@@ -151,11 +156,46 @@ def grade_shard(
                     pool_patches=(),
                 )
 
+            repo_pkgs = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(
+                env.base.workdir
+            )
+            patch_entry_by_sha = {entry["patch_sha256"]: (kind, entry) for kind, entry, _ in held_patches(task)}
+            variant_by_sha: dict[str, ProvisionedVariant] = {}
+            if env.candidate is not None and task["buggy_patch"].get("patch_sha256"):
+                variant_by_sha[task["buggy_patch"]["patch_sha256"]] = env.candidate
+            if env.clean_candidate is not None and task["clean_patch"].get("patch_sha256"):
+                variant_by_sha[task["clean_patch"]["patch_sha256"]] = env.clean_candidate
+
+            def _resolve_candidate_variant(cand_sha: str, is_clean_flag: bool) -> ProvisionedVariant | None:
+                if cand_sha and cand_sha in variant_by_sha:
+                    return variant_by_sha[cand_sha]
+                if cand_sha and cand_sha in patch_entry_by_sha:
+                    kind_k, entry = patch_entry_by_sha[cand_sha]
+                    vdir = env.root_dir / f"ex_{secrets.token_hex(4)}"
+                    shutil.copytree(env.base.workdir, vdir, symlinks=True)
+                    ok_p, p_sha, stripped, err_p = prov._apply_patch_to_dir(
+                        vdir, entry["patch"], strip_tests=prov.strip_agent_test_hunks, require_nonempty=True
+                    )
+                    if not ok_p:
+                        raise RuntimeError(f"extra patch apply failed ({cand_sha[:12]}): {err_p}")
+                    var = ProvisionedVariant(
+                        name=f"extra_{kind_k}_{cand_sha[:8]}",
+                        workdir=vdir,
+                        patch_sha256=p_sha,
+                        patch_applied=True,
+                        stripped_test_files=stripped,
+                    )
+                    variant_by_sha[cand_sha] = var
+                    return var
+                if cand_sha:
+                    raise RuntimeError(f"candidate_patch_sha256 {cand_sha[:12]} not found in task {iid}")
+                return env.clean_candidate if is_clean_flag else env.candidate
+
             gold_only_cache: dict[int, set[str]] = {}
             for r in rollouts:
                 pidx = int(r["prompt_idx"])
                 is_clean = bool(r["candidate_is_clean"])
-                cand_var = env.clean_candidate if is_clean else env.candidate
+                cand_var = _resolve_candidate_variant(str(r.get("candidate_patch_sha256") or ""), is_clean)
                 env_c = ProvisionedTaskEnv(
                     task_id=env.task_id,
                     repo=env.repo,
@@ -198,12 +238,37 @@ def grade_shard(
                         antihack_ok = gr.antihack.status == "VALID"
                         antihack_reasons = list(gr.antihack.reasons)
                         extracted_code = gr.antihack.code or ""
-                    if gr.base is not None:
-                        base_out, base_reason = gr.base.outcome.value, gr.base.reason
-                    if gr.candidate is not None:
-                        cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
                     if gr.gold is not None:
                         gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
+
+                    # Q10: Always record (base, candidate) outcomes even when gold short-circuited (FALSE_ALARM)!
+                    if antihack_ok and extracted_code and (gr.base is None or (gr.candidate is None and cand_var is not None)):
+                        t_sha = hashlib.sha256(extracted_code.encode("utf-8")).hexdigest()
+                        c_res = gr.candidate
+                        if c_res is None and cand_var is not None and grader_mode != "base_plus_gold":
+                            c_res, _ = grader._run_test_code_on_variant(
+                                env=env_c, variant=cand_var, test_code=extracted_code, test_sha=t_sha
+                            )
+                        b_res = gr.base
+                        if b_res is None:
+                            allow_inpkg = c_res is not None and c_res.outcome != Outcome.ERROR
+                            b_res, _ = grader._run_test_code_on_variant(
+                                env=env_c,
+                                variant=env_c.base,
+                                test_code=extracted_code,
+                                test_sha=t_sha,
+                                allow_base_inpkg_import_fail=allow_inpkg,
+                                repo_top_packages=repo_pkgs,
+                            )
+                        if b_res is not None:
+                            base_out, base_reason = b_res.outcome.value, b_res.reason
+                        if c_res is not None:
+                            cand_out, cand_reason = c_res.outcome.value, c_res.reason
+                    else:
+                        if gr.base is not None:
+                            base_out, base_reason = gr.base.outcome.value, gr.base.reason
+                        if gr.candidate is not None:
+                            cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
 
                     if check_gold_leak and tier in ("CATCH", "REPRO") and extracted_code:
                         ptxt = prompt_text_by_idx.get(pidx, "")
@@ -282,10 +347,11 @@ def main(
     tasks_jsonl: str,
     out_jsonl: str,
     split_prefix: str = "train",
-    arm: str = "diff_issue_first",
+    arm: str = "pre_plus_diff",
     grader_mode: str = "gold_and_candidate",
     n_shards: int = 16,
     check_gold_leak: bool = True,
+    splits_name: str = "splits_v3",
 ) -> None:
     tasks = {r["instance_id"]: r for r in (json.loads(ln) for ln in Path(tasks_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())}
 
@@ -312,9 +378,14 @@ def main(
         raise ValueError(f"Unmatched instance_ids in rollouts_jsonl ({len(missing_iids)}): {sorted(missing_iids)[:5]}")
 
     bundles = [{"task": tasks[iid], "rollouts": rlist} for iid, rlist in sorted(by_task.items())]
+    # Greedy bin-pack by rollout count so heavy multi-patch tasks never stack on one shard.
+    bundles.sort(key=lambda b: (-len(b["rollouts"]), b["task"]["instance_id"]))
     shards: list[list[dict[str, Any]]] = [[] for _ in range(n_shards)]
-    for i, b in enumerate(bundles):
-        shards[i % n_shards].append(b)
+    shard_loads = [0] * n_shards
+    for b in bundles:
+        idx = min(range(n_shards), key=lambda i: shard_loads[i])
+        shards[idx].append(b)
+        shard_loads[idx] += len(b["rollouts"])
     nonempty = [(i, sh) for i, sh in enumerate(shards) if sh]
 
     all_graded: list[dict[str, Any]] = []
@@ -325,6 +396,7 @@ def main(
         [arm] * len(nonempty),
         [grader_mode] * len(nonempty),
         [check_gold_leak] * len(nonempty),
+        [splits_name] * len(nonempty),
     ):
         all_graded.extend(res)
 

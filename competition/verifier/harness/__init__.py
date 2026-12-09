@@ -38,6 +38,7 @@ EXPOSURE_ARMS = (
     "location",
     "diff_issue_first",
     "diff_first",
+    "pre_plus_diff",
     "bottleneck",
 )
 

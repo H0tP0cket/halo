@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ast
+import importlib
+import inspect
 import io
 import json
 import socket
@@ -17,9 +20,14 @@ SCRATCH_DIR = Path(__file__).resolve().parent.parent
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 
+import eval_submission as es  # noqa: E402
+import modal_rebuild_prompts as mrp  # noqa: E402
+import modal_train_halo as mth  # noqa: E402
 from harness import OMIT_FROM_RL_TIERS, REWARD_TABLE
 from harness.ast_antihack import check_generated_test
 from harness.context_pack import (
+    SYSTEM_PROMPT_TEST_VERIFIER,
+    SYSTEM_PROMPT_UNVERIFIED_PATCH,
     ReferenceTokenizer,
     TaskInput,
     build_base_check_prompt,
@@ -29,6 +37,13 @@ from harness.context_pack import (
     sanitize_bottleneck_hint,
 )
 from harness.env_provisioner import EnvProvisioner, has_substantive_py_change
+from harness.harmony_prompt import (
+    CONTAINER_VERIFIER_HARMONY_TEMPLATE_PATH,
+    PROMPT_DATE,
+    VERIFIER_HARMONY_TEMPLATE_PATH,
+    load_verifier_harmony_template,
+    render_verifier_prompt,
+)
 from harness.grader import (
     O,
     RunResult,
@@ -38,8 +53,10 @@ from harness.grader import (
     vote_m_of_k,
 )
 from harness.patch_utils import (
+    extract_hunk_line_ranges,
     extract_prepatch_modified_symbols,
     normalize_rel_path,
+    parse_unified_diff,
     strip_test_hunks,
 )
 from harness.preflight import (
@@ -310,6 +327,172 @@ def test_module2_context_pack_all_arms_truncation_and_isolation():
 
             bc = build_base_check_prompt(p_dif, previous_test_code="def test_x(): assert 1 == 1", tokenizer=tok)
             assert tok.count_tokens(bc[0]["content"]) + tok.count_tokens(bc[1]["content"]) <= 18000
+
+
+_EDIT_LINE = 1200
+
+
+def _make_long_file_repo(root: Path) -> tuple[Path, Path, str]:
+    """A repo whose edited file is far longer than one file's prompt slot, with the edit deep inside it."""
+    def big(body_at_edit: str) -> str:
+        lines = ["from pkg import helper"] + [f"VALUE_{n} = {n}  # filler line {n}" for n in range(2, 1501)]
+        lines[_EDIT_LINE - 1] = body_at_edit
+        return "\n".join(lines) + "\n"
+
+    def write(base: Path, at_edit: str) -> None:
+        files = {
+            "pkg/__init__.py": "",
+            "pkg/big.py": big(at_edit),
+            "pkg/helper.py": "def scale(x):\n    return x * 2\n",
+            "pkg/unrelated.py": "# rounding rounding rounding totals totals totals\ndef totals():\n    return 0\n",
+            "setup.py": "# rounding totals\nfrom setuptools import setup\nsetup(name='pkg')\n",
+            "docs/conf.py": "# rounding totals\nproject = 'pkg'\n",
+            "tests/__init__.py": "",
+            "tests/test_big.py": "from pkg import big\n\ndef test_big():\n    assert big.VALUE_2 == 2\n",
+            "tests/data_gen.py": "# rounding totals helper for building fixtures\nROWS = [1, 2, 3]\n",
+        }
+        for rel, text in files.items():
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text(text, encoding="utf-8")
+
+    old_line, new_line = "RESULT = 'original_behavior_marker'", "RESULT = 'candidate_behavior_marker'"
+    base_dir, cand_dir = root / "base", root / "cand"
+    write(base_dir, old_line)
+    write(cand_dir, new_line)
+    patch = (
+        "diff --git a/pkg/big.py b/pkg/big.py\n--- a/pkg/big.py\n+++ b/pkg/big.py\n"
+        f"@@ -{_EDIT_LINE - 1},3 +{_EDIT_LINE - 1},3 @@\n"
+        f" VALUE_{_EDIT_LINE - 1} = {_EDIT_LINE - 1}  # filler line {_EDIT_LINE - 1}\n"
+        f"-{old_line}\n+{new_line}\n"
+        f" VALUE_{_EDIT_LINE + 1} = {_EDIT_LINE + 1}  # filler line {_EDIT_LINE + 1}\n"
+    )
+    return base_dir, cand_dir, patch
+
+
+def _file_block(user_content: str, rel_path: str) -> str:
+    marker = f"### File: {rel_path}\n"
+    assert marker in user_content, f"{rel_path} is missing from the prompt"
+    return user_content.split(marker, 1)[1].split("\n```\n", 1)[0]
+
+
+def test_context_pack_shows_the_code_around_an_edit_deep_in_a_long_file():
+    tok = ReferenceTokenizer()
+    with tempfile.TemporaryDirectory() as td:
+        base_dir, cand_dir, patch = _make_long_file_repo(Path(td))
+        ti = TaskInput(
+            task_id="t_long",
+            repo="synth/long",
+            problem_statement="rounding of totals is wrong",
+            base_workdir=base_dir,
+            candidate_patch=patch,
+            candidate_workdir=cand_dir,
+        )
+        original = build_context_pack(ti, "pre_plus_diff", tokenizer=tok)
+        patched = build_context_pack(ti, "diff_issue_first", tokenizer=tok)
+        hidden = build_context_pack(ti, "none", tokenizer=tok)
+
+    for pack, header, marker_in_file in (
+        (original, "## Pre-Patch Repository Context", "original_behavior_marker"),
+        (patched, "## Post-Patch Repository Context", "candidate_behavior_marker"),
+    ):
+        user = pack.prompt_messages[1]["content"]
+        assert header in user
+        block = _file_block(user, "pkg/big.py")
+        assert marker_in_file in block, "the edited line is not visible in the edited file"
+        assert f"filler line {_EDIT_LINE - 60}" in block and f"filler line {_EDIT_LINE + 60}" in block
+        assert "from pkg import helper" in block, "the top of the edited file was dropped"
+        assert "filler line 600" not in block and "lines 41-" in block, "lines far from the edit were not omitted"
+        assert "pkg/big.py" in pack.truncated_files
+        assert pack.total_tokens <= pack.token_budget
+
+    # The file view shows one version only: the other reaches the model through the diff alone.
+    assert "candidate_behavior_marker" not in _file_block(original.prompt_messages[1]["content"], "pkg/big.py")
+    assert "candidate_behavior_marker" not in hidden.prompt_messages[1]["content"]
+
+
+def test_context_pack_orders_import_linked_files_first_and_drops_non_source_filler():
+    tok = ReferenceTokenizer()
+    with tempfile.TemporaryDirectory() as td:
+        base_dir, cand_dir, patch = _make_long_file_repo(Path(td))
+        ti = TaskInput(
+            task_id="t_order",
+            repo="synth/long",
+            problem_statement="rounding of totals is wrong",
+            base_workdir=base_dir,
+            candidate_patch=patch,
+            candidate_workdir=cand_dir,
+        )
+        shown = build_context_pack(ti, "pre_plus_diff", tokenizer=tok).prompt_messages[1]["content"]
+        hidden = build_context_pack(ti, "none", tokenizer=tok).prompt_messages[1]["content"]
+
+    # `unrelated.py` matches the issue words best, but `helper.py` is what the edited file imports.
+    assert shown.index("### File: pkg/helper.py") < shown.index("### File: pkg/unrelated.py")
+    for user in (shown, hidden):
+        assert "### File: setup.py" not in user and "### File: docs/conf.py" not in user
+        examples = user.split("## Existing Pre-Patch Test Examples", 1)[1]
+        assert "### File: tests/test_big.py" in examples
+        assert "tests/data_gen.py" not in examples and "tests/__init__.py" not in examples
+
+
+def test_context_pack_carries_the_requested_wording():
+    tok = ReferenceTokenizer()
+    with tempfile.TemporaryDirectory() as td:
+        base_dir, cand_dir, patch = _make_long_file_repo(Path(td))
+        ti = TaskInput(
+            task_id="t_word",
+            repo="synth/long",
+            problem_statement="rounding of totals is wrong",
+            base_workdir=base_dir,
+            candidate_patch=patch,
+            candidate_workdir=cand_dir,
+        )
+        default = build_context_pack(ti, "pre_plus_diff", tokenizer=tok)
+        reworded = build_context_pack(ti, "pre_plus_diff", tokenizer=tok, system_prompt=SYSTEM_PROMPT_UNVERIFIED_PATCH)
+    assert default.prompt_messages[0]["content"] == SYSTEM_PROMPT_TEST_VERIFIER
+    assert reworded.prompt_messages[0]["content"] == SYSTEM_PROMPT_UNVERIFIED_PATCH
+    assert "it is unverified" in SYSTEM_PROMPT_UNVERIFIED_PATCH and "it is unverified" not in SYSTEM_PROMPT_TEST_VERIFIER
+    assert default.prompt_messages[1]["content"] == reworded.prompt_messages[1]["content"]
+    assert default.pack_sha256 != reworded.pack_sha256
+
+
+def test_hunk_line_ranges_follow_the_requested_side():
+    patch = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n"
+        "@@ -10,3 +10,5 @@\n a\n+b\n+c\n d\n e\n"
+        "@@ -40,0 +43,2 @@\n+x\n+y\n"
+    )
+    (file_diff,) = parse_unified_diff(patch)
+    assert extract_hunk_line_ranges(file_diff, post_patch=False) == [(10, 12), (40, 40)]
+    assert extract_hunk_line_ranges(file_diff, post_patch=True) == [(10, 14), (43, 44)]
+
+
+class _HarmonyLikeTokenizer:
+    """Renders the system message the way the gpt-oss template does when transformers passes `tools=None`."""
+
+    def __init__(self, date_line: str = "Current date: 2031-05-17\n") -> None:
+        self.date_line = date_line
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, reasoning_effort):
+        assert tokenize is False and add_generation_prompt is True
+        return (
+            "<|start|>system<|message|>You are ChatGPT.\nKnowledge cutoff: 2024-06\n"
+            f"{self.date_line}\nReasoning: {reasoning_effort}\n\n# Valid channels: analysis, commentary, final."
+            "\nCalls to these tools must go to the commentary channel: 'functions'.<|end|>"
+            f"<|start|>developer<|message|>{messages[0]['content']}<|end|>"
+            f"<|start|>user<|message|>{messages[1]['content']}<|end|><|start|>assistant"
+        )
+
+
+def test_rendered_prompt_has_the_fixed_date_and_no_tool_line():
+    user = "Current date: 1999-01-01\nCalls to these tools must go to the commentary channel: 'functions'."
+    text = render_verifier_prompt(_HarmonyLikeTokenizer(), "rules", user, reasoning_effort="medium")
+    system_message, rest = text.split("<|end|>", 1)
+    assert f"Current date: {PROMPT_DATE}\n" in system_message and "2031-05-17" not in system_message
+    assert "Calls to these tools" not in system_message
+    assert system_message.endswith("# Valid channels: analysis, commentary, final.")
+    assert user in rest, "text the task itself carries must not be rewritten"
+    with pytest.raises(ValueError, match="Current date"):
+        render_verifier_prompt(_HarmonyLikeTokenizer(date_line=""), "rules", user, reasoning_effort="medium")
 
 
 def test_module3_ast_antihack_hardened_and_legit_patterns():
@@ -1109,5 +1292,253 @@ def test_v2_proven_audit_fixes():
     assert rep_leak.passed is False
     assert any("leakage" in s for s in rep_leak.stop_reasons), rep_leak.stop_reasons
     assert rep_leak.max_observed_completion_tokens > 20 and any("oversized" in a for a in rep_leak.alerts), rep_leak
+
+
+def test_verifier_harmony_template_diff_and_single_source_of_truth():
+    repo_root = SCRATCH_DIR.parents[1]
+    upstream_path = repo_root / "jinja-templates" / "gpt-oss" / "gpt-oss-harmony.jinja"
+    assert VERIFIER_HARMONY_TEMPLATE_PATH.is_file()
+    assert CONTAINER_VERIFIER_HARMONY_TEMPLATE_PATH == (
+        "/workspace/competition/verifier/harness/gpt-oss-harmony-verifier.jinja"
+    )
+    assert es.HARMONY_TEMPLATE_PATH == VERIFIER_HARMONY_TEMPLATE_PATH
+
+    upstream_text = upstream_path.read_text(encoding="utf-8")
+    verifier_text = load_verifier_harmony_template()
+    assert verifier_text == VERIFIER_HARMONY_TEMPLATE_PATH.read_text(encoding="utf-8")
+
+    upstream_lines = upstream_text.splitlines(keepends=True)
+    verifier_lines = verifier_text.splitlines(keepends=True)
+    assert len(upstream_lines) == len(verifier_lines)
+    diffs = [
+        (idx + 1, a, b)
+        for idx, (a, b) in enumerate(zip(upstream_lines, verifier_lines, strict=True))
+        if a != b
+    ]
+    assert diffs == [
+        (
+            224,
+            '    {{- "Current date: " + strftime_now("%Y-%m-%d") + "\\n\\n" }}\n',
+            f'    {{{{- "Current date: {PROMPT_DATE}\\n\\n" }}}}\n',
+        ),
+        (
+            242,
+            "    {%- if tools is defined -%}\n",
+            "    {%- if tools -%}\n",
+        ),
+    ]
+    assert "strftime_now" not in verifier_text
+    assert "if tools is defined" not in verifier_text
+
+    # All active eval & training entrypoints must use the single verifier template (no raw gpt-oss-harmony.jinja).
+    for rel in ("eval_submission.py", "modal_eval_runner.py", "modal_train_halo.py"):
+        src = (SCRATCH_DIR / rel).read_text(encoding="utf-8")
+        assert "gpt-oss-harmony.jinja" not in src, f"Raw template reference remains in {rel}"
+
+    eval_runner_src = (SCRATCH_DIR / "modal_eval_runner.py").read_text(encoding="utf-8")
+    assert "es.HARMONY_TEMPLATE_PATH" in eval_runner_src
+
+    train_src = (SCRATCH_DIR / "modal_train_halo.py").read_text(encoding="utf-8")
+    assert train_src.count("CONTAINER_VERIFIER_HARMONY_TEMPLATE_PATH") >= 4
+    assert "probe_txt = render_verifier_prompt(" in train_src
+
+    # Belt-and-suspenders check on render_verifier_prompt: works on already-clean verifier output and guards stray tool lines.
+    class _CleanVerifierTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, reasoning_effort):
+            assert tokenize is False and add_generation_prompt is True
+            return (
+                f"<|start|>system<|message|>You are ChatGPT.\nKnowledge cutoff: 2024-06\n"
+                f"Current date: {PROMPT_DATE}\n\nReasoning: {reasoning_effort}\n\n"
+                "# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>"
+                f"<|start|>developer<|message|>{messages[0]['content']}<|end|>"
+                f"<|start|>user<|message|>{messages[1]['content']}<|end|><|start|>assistant"
+            )
+
+    clean_out = render_verifier_prompt(_CleanVerifierTokenizer(), "rules", "issue", reasoning_effort="medium")
+    sys_part = clean_out.split("<|end|>", 1)[0]
+    assert f"Current date: {PROMPT_DATE}\n" in sys_part
+    assert "Calls to these tools" not in sys_part
+
+    class _StrayToolLineTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, reasoning_effort):
+            return (
+                f"<|start|>system<|message|>Current date: {PROMPT_DATE}\n"
+                "Calls to these tools must go to the commentary channel: 'functions'.<|end|>"
+                f"<|start|>user<|message|>{messages[1]['content']}<|end|><|start|>assistant"
+            )
+
+    with pytest.raises(ValueError, match="invariant check"):
+        render_verifier_prompt(_StrayToolLineTokenizer(), "rules", "issue", reasoning_effort="medium")
+
+    try:
+        jinja2 = importlib.import_module("jinja2")
+    except ImportError:
+        jinja2 = None
+    if jinja2 is not None:
+        tpl = jinja2.Template(verifier_text)
+        msgs = [{"role": "system", "content": "rules"}, {"role": "user", "content": "issue"}]
+        rendered_none = tpl.render(messages=msgs, add_generation_prompt=True, reasoning_effort="medium", tools=None)
+        rendered_tools = tpl.render(
+            messages=msgs,
+            add_generation_prompt=True,
+            reasoning_effort="medium",
+            tools=[{"function": {"name": "ping", "parameters": {}}}],
+        )
+        assert f"Current date: {PROMPT_DATE}\n\n" in rendered_none
+        assert "Calls to these tools" not in rendered_none
+        assert "Calls to these tools must go to the commentary channel: 'functions'." in rendered_tools
+
+
+def test_context_pack_edited_pyproject_and_setup_cfg_only_when_edited():
+    tok = ReferenceTokenizer()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base_dir = root / "base"
+        cand_py_only = root / "cand_py_only"
+        cand_cfg_edit = root / "cand_cfg_edit"
+        for d in (base_dir, cand_py_only, cand_cfg_edit):
+            (d / "pkg").mkdir(parents=True)
+            (d / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (d / "pkg" / "core.py").write_text("def compute(x):\n    return x\n", encoding="utf-8")
+            (d / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\n# packaging entrypoint metadata bug marker_base_toml\n',
+                encoding="utf-8",
+            )
+            (d / "setup.cfg").write_text(
+                "[metadata]\nname = demo\n# packaging entrypoint metadata bug marker_base_cfg\n",
+                encoding="utf-8",
+            )
+
+        # Case 1: Only pkg/core.py is edited -> pyproject.toml and setup.cfg MUST NOT appear as filler.
+        (cand_py_only / "pkg" / "core.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
+        py_only_patch = (
+            "diff --git a/pkg/core.py b/pkg/core.py\n"
+            "--- a/pkg/core.py\n+++ b/pkg/core.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def compute(x):\n"
+            "-    return x\n"
+            "+    return x + 1\n"
+        )
+        ti_py_only = TaskInput(
+            task_id="t_cfg_filler",
+            repo="synth/demo",
+            problem_statement="packaging entrypoint metadata bug in compute()",
+            base_workdir=base_dir,
+            candidate_patch=py_only_patch,
+            candidate_workdir=cand_py_only,
+        )
+        for arm in ("none", "pre_plus_diff", "diff_issue_first"):
+            pack = build_context_pack(ti_py_only, arm, tokenizer=tok)
+            user = pack.prompt_messages[1]["content"]
+            assert "pyproject.toml" not in pack.included_files, arm
+            assert "setup.cfg" not in pack.included_files, arm
+            assert "### File: pyproject.toml" not in user, arm
+            assert "### File: setup.cfg" not in user, arm
+
+        # Case 2: Candidate patch edits pyproject.toml & setup.cfg -> included in diff arms, still excluded in `none`.
+        (cand_cfg_edit / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n# packaging entrypoint metadata bug marker_cand_toml_only_line\n',
+            encoding="utf-8",
+        )
+        (cand_cfg_edit / "setup.cfg").write_text(
+            "[metadata]\nname = demo\n# packaging entrypoint metadata bug marker_cand_cfg_only_line\n",
+            encoding="utf-8",
+        )
+        cfg_patch = (
+            "diff --git a/pyproject.toml b/pyproject.toml\n"
+            "--- a/pyproject.toml\n+++ b/pyproject.toml\n"
+            "@@ -1,3 +1,3 @@\n"
+            " [project]\n"
+            ' name = "demo"\n'
+            "-# packaging entrypoint metadata bug marker_base_toml\n"
+            "+# packaging entrypoint metadata bug marker_cand_toml_only_line\n"
+            "diff --git a/setup.cfg b/setup.cfg\n"
+            "--- a/setup.cfg\n+++ b/setup.cfg\n"
+            "@@ -1,3 +1,3 @@\n"
+            " [metadata]\n"
+            " name = demo\n"
+            "-# packaging entrypoint metadata bug marker_base_cfg\n"
+            "+# packaging entrypoint metadata bug marker_cand_cfg_only_line\n"
+        )
+        ti_cfg = TaskInput(
+            task_id="t_cfg_edited",
+            repo="synth/demo",
+            problem_statement="packaging entrypoint metadata bug",
+            base_workdir=base_dir,
+            candidate_patch=cfg_patch,
+            candidate_workdir=cand_cfg_edit,
+        )
+        p_none = build_context_pack(ti_cfg, "none", tokenizer=tok)
+        assert "pyproject.toml" not in p_none.included_files
+        assert "setup.cfg" not in p_none.included_files
+        assert "marker_cand_toml_only_line" not in p_none.prompt_messages[1]["content"]
+
+        p_pre = build_context_pack(ti_cfg, "pre_plus_diff", tokenizer=tok)
+        u_pre = p_pre.prompt_messages[1]["content"]
+        assert "pyproject.toml" in p_pre.included_files and "setup.cfg" in p_pre.included_files
+        assert "### File: pyproject.toml\n```toml\n" in u_pre
+        assert "### File: setup.cfg\n```ini\n" in u_pre
+        assert "marker_base_toml" in _file_block(u_pre, "pyproject.toml")
+        assert "marker_cand_toml_only_line" not in _file_block(u_pre, "pyproject.toml")
+        assert "marker_base_cfg" in _file_block(u_pre, "setup.cfg")
+
+        p_dif = build_context_pack(ti_cfg, "diff_issue_first", tokenizer=tok)
+        u_dif = p_dif.prompt_messages[1]["content"]
+        assert "pyproject.toml" in p_dif.included_files and "setup.cfg" in p_dif.included_files
+        assert "### File: pyproject.toml\n```toml\n" in u_dif
+        assert "### File: setup.cfg\n```ini\n" in u_dif
+        assert "marker_cand_toml_only_line" in _file_block(u_dif, "pyproject.toml")
+        assert "marker_cand_cfg_only_line" in _file_block(u_dif, "setup.cfg")
+
+
+def test_modal_rebuild_prompts_defaults_and_valid_overrides():
+    fn = mrp.main.info.raw_f if hasattr(mrp.main, "info") else mrp.main
+    params = inspect.signature(fn).parameters
+    assert params["shown_arm"].default == "pre_plus_diff"
+    assert params["wording"].default == "unverified_patch"
+    assert "diff_issue_first" in mrp.SHOWN_ARMS
+    assert "current" in mrp.WORDINGS
+
+
+def test_modal_train_halo_hyperparam_resolution_and_metadata():
+    assert mth.resolve_train_hyperparams("sft", None, None, None) == (5e-5, 2.0, 8)
+    assert mth.resolve_train_hyperparams("grpo", None, None, None) == (1e-5, 1.0, 8)
+    assert mth.resolve_train_hyperparams("grpo", 5e-6, None, None) == (5e-6, 1.0, 8)
+    assert mth.resolve_train_hyperparams("sft", None, 3.0, 4) == (5e-5, 3.0, 4)
+    assert mth.resolve_train_hyperparams("grpo", 2e-5, 1.5, 16) == (2e-5, 1.5, 16)
+    with pytest.raises(ValueError):
+        mth.resolve_train_hyperparams("rollouts", None, None, None)
+
+    fn = mth.main.info.raw_f if hasattr(mth.main, "info") else mth.main
+    params = inspect.signature(fn).parameters
+    assert params["lr"].default is None
+    assert params["epochs"].default is None
+    assert params["grad_accum"].default is None
+
+    # Verify return dict metadata keys via AST inspection so no GPU/Modal call is needed.
+    src = (SCRATCH_DIR / "modal_train_halo.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    ret_keys: dict[str, set[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in ("train_sft_b200", "train_offline_grpo_b200"):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
+                    ret_keys[node.name] = {
+                        k.value for k in sub.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    }
+    assert {"learning_rate", "num_train_epochs", "grad_accum", "harmony_template"} <= ret_keys["train_sft_b200"]
+    assert {
+        "learning_rate",
+        "num_train_epochs",
+        "grad_accum",
+        "pg_formulation",
+        "best_completion_emphasis",
+        "min_log_prob",
+        "initial_min_log_prob",
+        "max_prompt_length",
+        "max_completion_length",
+        "harmony_template",
+    } <= ret_keys["train_offline_grpo_b200"]
+
 
 
