@@ -51,3 +51,7 @@ def test_sampled_stop_and_length_cut_keep_only_emitted_tokens():
 def test_sampled_ids_refuse_invalid_or_over_budget_sequences(ids):
     with pytest.raises(ValueError, match="sampled"):
         _tokenize({"sampled_token_ids": ids})
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
