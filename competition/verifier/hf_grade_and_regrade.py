@@ -29,6 +29,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .artifact_cache import publish_cache
+    from .grading_cache import cached_grades, grading_digest, load_rollouts, load_tasks, validate_grades
+else:
+    from artifact_cache import publish_cache
+    from grading_cache import cached_grades, grading_digest, load_rollouts, load_tasks, validate_grades
+
 HALO_HOPPER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 BUCKET_ID = "sidsri06/halo-runs"
 WINNER_TIERS = ("CATCH", "REPRO")
@@ -74,22 +81,27 @@ def _worker_grade(args: argparse.Namespace) -> None:
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     shard_spec = json.loads((job_dir / f"in_shard_{args.shard_idx}.json").read_text(encoding="utf-8"))
     task_groups: list[dict[str, Any]] = shard_spec["task_groups"]
-    expected_rows = sum(len(b["rollouts"]) for b in task_groups)
-    if out_shard.is_file():
-        existing = _load_jsonl(out_shard)
-        if len(existing) == expected_rows:
-            print(f"[HF GRADE SHARD {args.shard_idx}] Cache hit ({len(existing)} rows) -> skipping.", flush=True)
-            return
+    expected = [r for b in task_groups for r in b["rollouts"]]
+    snap_dirs = (Path("/vol/snapshots_all"),)
+    prompts_p = job_dir / "prompts.jsonl" if args.check_gold_leak and shard_spec.get("has_prompts") else None
+    digest = grading_digest(
+        task_groups, worker=Path(__file__), harness=job_dir / "code/harness", snapshot_dirs=snap_dirs,
+        image=HALO_HOPPER_IMAGE, mode="grade", grader_mode=args.grader_mode,
+        check_gold_leak=args.check_gold_leak, prompts=prompts_p,
+    )
+    if cached_grades(out_shard, digest, expected) is not None:
+        print(f"[HF GRADE SHARD {args.shard_idx}] Verified cache hit ({len(expected)} rows).", flush=True)
+        return
 
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
     halo_excludes_p = _build_halo_excludes_file(Path(f"/tmp/halo_excludes_grd_{args.shard_idx}.txt"))
-    snap_dirs = (Path("/vol/snapshots_all"),)
 
     prompt_text_by_idx: dict[int, str] = {}
-    prompts_p = job_dir / "prompts.jsonl"
-    if args.check_gold_leak and prompts_p.is_file():
+    if prompts_p is not None:
         for pr in _load_jsonl(prompts_p):
+            if int(pr["prompt_idx"]) in prompt_text_by_idx:
+                raise ValueError(f"Duplicate prompt index {pr['prompt_idx']} in {prompts_p}")
             prompt_text_by_idx[int(pr["prompt_idx"])] = str(pr.get("user_content") or "")
 
     def grade_one_task(bundle: dict[str, Any]) -> list[dict[str, Any]]:
@@ -313,7 +325,7 @@ def _worker_grade(args: argparse.Namespace) -> None:
                 })
             return out_rows
         except Exception as exc:
-            for r in rollouts:
+            for r in rollouts[len(out_rows):]:
                 out_rows.append({
                     **r,
                     "grader_mode": args.grader_mode,
@@ -350,7 +362,9 @@ def _worker_grade(args: argparse.Namespace) -> None:
                     f"CATCH={tc['CATCH']} REPRO={tc['REPRO']} FA={tc['FALSE_ALARM']} ERR={tc['ENV_BROKEN']} | {time.monotonic()-t0:.0f}s",
                     flush=True,
                 )
+    validate_grades(graded, expected)
     _write_jsonl(out_shard, graded)
+    publish_cache(out_shard, digest)
 
 
 def _worker_regrade(args: argparse.Namespace) -> None:
@@ -362,17 +376,19 @@ def _worker_regrade(args: argparse.Namespace) -> None:
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     shard_spec = json.loads((job_dir / f"in_shard_{args.shard_idx}.json").read_text(encoding="utf-8"))
     task_groups: list[dict[str, Any]] = shard_spec["task_groups"]
-    expected_rows = sum(len(b["winners"]) for b in task_groups)
-    if out_shard.is_file():
-        existing = _load_jsonl(out_shard)
-        if len(existing) == expected_rows:
-            print(f"[HF REGRADE SHARD {args.shard_idx}] Cache hit ({len(existing)} rows) -> skipping.", flush=True)
-            return
+    expected = [r for b in task_groups for r in b["winners"]]
+    snap_dirs = (Path("/vol/snapshots_all"),)
+    digest = grading_digest(
+        task_groups, worker=Path(__file__), harness=job_dir / "code/harness", snapshot_dirs=snap_dirs,
+        image=HALO_HOPPER_IMAGE, mode="regrade",
+    )
+    if cached_grades(out_shard, digest, expected, regrade=True) is not None:
+        print(f"[HF REGRADE SHARD {args.shard_idx}] Verified cache hit ({len(expected)} rows).", flush=True)
+        return
 
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
     halo_excludes_p = _build_halo_excludes_file(Path(f"/tmp/halo_excludes_regrade_{args.shard_idx}.txt"))
-    snap_dirs = (Path("/vol/snapshots_all"),)
 
     def regrade_one_task(bundle: dict[str, Any]) -> list[dict[str, Any]]:
         task = bundle["task"]
@@ -495,7 +511,9 @@ def _worker_regrade(args: argparse.Namespace) -> None:
             out.extend(fut.result())
             if done % 5 == 0 or done == len(task_groups):
                 print(f"[HF REGRADE SHARD {args.shard_idx}] tasks {done}/{len(task_groups)} rows={len(out)} {time.monotonic()-t0:.0f}s", flush=True)
+    validate_grades(out, expected, regrade=True)
     _write_jsonl(out_shard, out)
+    publish_cache(out_shard, digest)
 
 
 def _sync_code_and_run_shards(
@@ -523,6 +541,8 @@ def _sync_code_and_run_shards(
     try:
         adds: list[tuple[str, str]] = [
             (str(script_p), f"{prefix}/hf_grade_and_regrade.py"),
+            (str(script_p.with_name("artifact_cache.py")), f"{prefix}/artifact_cache.py"),
+            (str(script_p.with_name("grading_cache.py")), f"{prefix}/grading_cache.py"),
         ]
         for f in harness_dir.rglob("*.py"):
             if "__pycache__" in f.parts:
@@ -538,7 +558,8 @@ def _sync_code_and_run_shards(
         nonempty = [(i, sh) for i, sh in enumerate(shards) if sh]
         for i, sh in nonempty:
             sp = tmp_dir / f"in_shard_{i}.json"
-            sp.write_text(json.dumps({"task_groups": sh}, ensure_ascii=False), encoding="utf-8")
+            spec = {"task_groups": sh, "has_prompts": bool(extra_uploads)}
+            sp.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
             adds.append((str(sp), f"{prefix}/in_shard_{i}.json"))
 
         print(f"[HF {mode.upper()} {run_tag}] Uploading {len(adds)} files ({len(nonempty)} shards) -> bucket...", flush=True)
@@ -633,16 +654,11 @@ def _sync_code_and_run_shards(
 
 
 def cmd_grade(args: argparse.Namespace) -> None:
-    tasks = {r["instance_id"]: r for r in _load_jsonl(args.tasks_jsonl)}
-    dedup: dict[tuple[int, int], dict[str, Any]] = {}
-    for row in _load_jsonl(args.rollouts_jsonl):
-        key = (int(row["prompt_idx"]), int(row.get("sample_idx", 0)))
-        prev = dedup.get(key)
-        if prev is None or (not prev.get("ok") and row.get("ok")) or (prev.get("ok") == row.get("ok")):
-            dedup[key] = row
+    tasks = load_tasks(args.tasks_jsonl)
+    rollouts = load_rollouts(args.rollouts_jsonl)
 
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in dedup.values():
+    for row in rollouts:
         iid = row["instance_id"]
         if iid not in tasks:
             raise ValueError(f"Unmatched instance_id: {iid}")
@@ -658,7 +674,9 @@ def cmd_grade(args: argparse.Namespace) -> None:
         loads[idx] += len(b["rollouts"])
 
     extra_up = []
-    if args.prompts_jsonl and args.prompts_jsonl.is_file():
+    if args.prompts_jsonl:
+        if not args.prompts_jsonl.is_file():
+            raise FileNotFoundError(args.prompts_jsonl)
         extra_up.append((str(args.prompts_jsonl), f"grade_jobs/{args.run_tag}/prompts.jsonl"))
 
     extra_args = ["--grader-mode", args.grader_mode]
@@ -674,6 +692,7 @@ def cmd_grade(args: argparse.Namespace) -> None:
         extra_worker_args=extra_args,
         extra_uploads=extra_up,
     )
+    validate_grades(all_graded, rollouts)
     all_graded.sort(key=lambda r: (int(r["prompt_idx"]), int(r.get("sample_idx", 0))))
     _write_jsonl(args.out_jsonl, all_graded)
 
@@ -709,10 +728,10 @@ def cmd_grade(args: argparse.Namespace) -> None:
 
 
 def cmd_regrade(args: argparse.Namespace) -> None:
-    tasks = {r["instance_id"]: r for r in _load_jsonl(args.tasks_jsonl)}
+    tasks = load_tasks(args.tasks_jsonl)
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for path in (Path(p.strip()).expanduser() for p in args.graded_jsonl.split(",") if p.strip()):
-        for row in _load_jsonl(path):
+        for row in load_rollouts(path):
             if row.get("tier") not in WINNER_TIERS or not row.get("extracted_code"):
                 continue
             by_task[row["instance_id"]].append({
@@ -724,10 +743,13 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                 "candidate_is_clean": bool(row["candidate_is_clean"]),
                 "tier": row["tier"],
                 "cand_outcome": row.get("cand_outcome", ""),
+                "code_sha256": hashlib.sha256(row["extracted_code"].encode()).hexdigest(),
                 "extracted_code": row["extracted_code"],
             })
 
     bundles = [{"task": tasks[iid], "winners": by_task[iid]} for iid in sorted(by_task)]
+    expected = [r for b in bundles for r in b["winners"]]
+    validate_grades(expected, expected, regrade=True)
     shards: list[list[dict[str, Any]]] = [[] for _ in range(max(1, min(args.n_shards, len(bundles))))]
     for i, b in enumerate(bundles):
         shards[i % len(shards)].append(b)
@@ -740,6 +762,7 @@ def cmd_regrade(args: argparse.Namespace) -> None:
         timeout=args.timeout,
         extra_worker_args=[],
     )
+    validate_grades(rows, expected, regrade=True)
     rows.sort(key=lambda r: (r["src"], r["prompt_idx"], r["sample_idx"]))
     _write_jsonl(args.out_jsonl, rows)
     print(json.dumps({"n_regraded": len(rows), "saved_to": str(args.out_jsonl)}, indent=2), flush=True)

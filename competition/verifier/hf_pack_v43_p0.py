@@ -32,9 +32,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .artifact_cache import cache_hit, file_hash, fingerprint, publish_cache, require_keys
+else:
+    from artifact_cache import cache_hit, file_hash, fingerprint, publish_cache, require_keys
+
 BUCKET_ID = "sidsri06/halo-runs"
 HALO_HOPPER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 _DIFF_B_RE = re.compile(r"^\+\+\+ b/(.+)$", re.M)
+_FILE_HEADER = re.compile(r"^### File: ([^\n]+)\n```\w*\n", re.M)
+_CUT_MARKER = re.compile(r"^# \.\.\. \[(?:lines \d+-\d+ omitted|truncated)\]|^\.\.\. \(truncated", re.I | re.M)
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -57,7 +64,8 @@ def _extract_gold_py_files(gold_patch: str) -> list[str]:
     return sorted(set(files))
 
 
-def _check_gold_visibility(gold_files: list[str], user_content: str) -> str:
+def _legacy_gold_visibility(gold_files: list[str], user_content: str) -> str:
+    """Preserve the original selection criterion for the rollout and hint rosters."""
     if not gold_files:
         return "NO_GOLD_PY"
     uc = user_content or ""
@@ -81,6 +89,72 @@ def _check_gold_visibility(gold_files: list[str], user_content: str) -> str:
     if trunc > 0:
         return "TRUNCATED_GOLD_FILE"
     return "FULL_GOLD_FILE"
+
+
+def _check_gold_visibility(
+    gold_files: list[str],
+    user_content: str,
+    *,
+    included_files: list[str] | None = None,
+    truncated_files: list[str] | None = None,
+) -> str:
+    """Audit exact P0 source sections, including omissions in archived packets without file lists."""
+    if not gold_files:
+        return "NO_GOLD_PY"
+    context = user_content.rpartition("## Pre-Patch Repository Context\n")[2]
+    context = context.partition("\n## Existing Pre-Patch Test Examples")[0]
+    sections = _FILE_HEADER.split(context)
+    files = dict(zip(sections[1::2], sections[2::2], strict=True))
+    if any(path not in files or (included_files is not None and path not in included_files) for path in gold_files):
+        return "MISSING_GOLD_FILE"
+    cuts = set(truncated_files or ())
+    for path in gold_files:
+        body = files[path].rstrip()
+        if path in cuts or not body.endswith("\n```") or _CUT_MARKER.search(body):
+            return "TRUNCATED_GOLD_FILE"
+    return "FULL_GOLD_FILE"
+
+
+def _audit_prompt(task: dict[str, Any], prompt: dict[str, Any]) -> str:
+    return _check_gold_visibility(
+        _extract_gold_py_files(task.get("gold_patch", "")),
+        prompt["user_content"],
+        included_files=prompt.get("included_files"),
+        truncated_files=prompt.get("truncated_files"),
+    )
+
+
+def audit_visibility(splits_dir: Path) -> dict[str, Any]:
+    """Recount the saved C2 training roster locally without rewriting its eligibility or membership."""
+    v43 = splits_dir / "prompts_v4_3"
+    roster = json.loads((v43 / "c2_hint_roster_600.json").read_text(encoding="utf-8"))
+    items = roster["tasks"]
+    ids = {r["instance_id"] for r in items}
+    if len(ids) != len(items) or len(items) != roster["total_tasks"]:
+        raise ValueError("Duplicate or missing C2 roster entries")
+    source = [t for t in _load_jsonl(splits_dir / "train_tasks_v4_3.jsonl") if t["instance_id"] in ids]
+    tasks = {t["instance_id"]: t for t in source}
+    if len(source) != len(tasks) or tasks.keys() != ids:
+        raise ValueError("Duplicate or missing C2 training task")
+    checks = {}
+    for path in (splits_dir / "prompts_v4_2/train_core_paired_p0.jsonl", v43 / "v43_all_new_p0_prompts.jsonl"):
+        for prompt in _load_jsonl(path):
+            iid = prompt["instance_id"]
+            if iid not in ids or prompt["candidate_is_clean"]:
+                continue
+            key = (iid, prompt["prompt_idx"])
+            if key in checks or prompt["candidate_patch_sha256"] != tasks[iid]["buggy_patch"]["patch_sha256"]:
+                raise ValueError(f"Duplicate or mismatched training prompt {key}")
+            checks[key] = _audit_prompt(tasks[iid], prompt)
+    if checks.keys() != {(r["instance_id"], r["prompt_idx"]) for r in items}:
+        raise ValueError("Training prompts do not match C2 roster keys")
+    audited = [{**r, "gold_visibility_audit": checks[r["instance_id"], r["prompt_idx"]]} for r in items]
+    return {
+        "total_tasks": len(items),
+        "legacy_counts": dict(Counter(r["gold_visibility"] for r in items)),
+        "audit_counts": dict(Counter(r["gold_visibility_audit"] for r in audited)),
+        "changed": [r for r in audited if r["gold_visibility"] != r["gold_visibility_audit"]],
+    }
 
 
 def _shallow_checkout(repo: str, base_commit: str, dest: Path) -> tuple[bool, str]:
@@ -127,6 +201,20 @@ def _shallow_checkout(repo: str, base_commit: str, dest: Path) -> tuple[bool, st
     return False, "exhausted"
 
 
+def _validate_packs(tasks, prompts, errors):
+    failed = {r["instance_id"] for r in errors}
+    if len(failed) != len(errors) or not failed <= {t["instance_id"] for t in tasks}:
+        raise ValueError("Duplicate or unexpected packing error")
+    expected = (
+        {"instance_id": task["instance_id"], "candidate_is_clean": clean,
+         "candidate_patch_sha256": task[slot]["patch_sha256"], "base_commit": task["base_commit"]}
+        for task in tasks if task["instance_id"] not in failed
+        for clean, slot in ((False, "buggy_patch"), (True, "clean_patch"))
+        if (task.get(slot) or {}).get("patch")
+    )
+    require_keys(prompts, expected, ("instance_id", "candidate_is_clean", "candidate_patch_sha256", "base_commit"))
+
+
 def _worker_pack(args: argparse.Namespace) -> None:
     job_dir = Path(args.job_dir)
     sys.path.insert(0, str(job_dir / "code"))
@@ -135,7 +223,11 @@ def _worker_pack(args: argparse.Namespace) -> None:
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     err_shard = job_dir / f"err_shard_{args.shard_idx}.json"
     tasks = json.loads((job_dir / f"in_shard_{args.shard_idx}.json").read_text(encoding="utf-8"))["tasks"]
-    if out_shard.is_file() and err_shard.is_file():
+    harness = job_dir / "code/harness"
+    digest = fingerprint(tasks, HALO_HOPPER_IMAGE, file_hash(Path(__file__)),
+                         {p.name: file_hash(p) for p in harness.glob("*.py")})
+    if cache_hit(out_shard, digest) and cache_hit(err_shard, digest):
+        _validate_packs(tasks, _load_jsonl(out_shard), json.loads(err_shard.read_text())["errors"])
         print(f"[HF PACK SHARD {args.shard_idx}] Cache hit -> skipping.", flush=True)
         return
 
@@ -185,7 +277,7 @@ def _worker_pack(args: argparse.Namespace) -> None:
                 )
                 pack = build_context_pack(ti, "pre_plus_diff", tokenizer=tok, token_budget=20000)
                 usr_c = pack.prompt_messages[1]["content"]
-                vis = _check_gold_visibility(gold_py, usr_c)
+                vis = _legacy_gold_visibility(gold_py, usr_c)
                 out_prompts.append({
                     "instance_id": iid,
                     "repo": task["repo"],
@@ -201,6 +293,8 @@ def _worker_pack(args: argparse.Namespace) -> None:
                     "n_extra_buggy": len(task.get("extra_buggy_patches") or []),
                     "n_extra_clean": len(task.get("extra_clean_patches") or []),
                     "gold_visibility": vis,
+                    "included_files": pack.included_files,
+                    "truncated_files": pack.truncated_files,
                     "snap_status": snap_cached,
                     "arm": "pre_plus_diff",
                     "total_tokens": pack.total_tokens,
@@ -230,8 +324,11 @@ def _worker_pack(args: argparse.Namespace) -> None:
                     f"[HF PACK SHARD {args.shard_idx}] {done}/{len(tasks)} | prompts={len(all_prompts)} err={len(errors)} | {time.monotonic()-t0:.0f}s",
                     flush=True,
                 )
+    _validate_packs(tasks, all_prompts, errors)
     _write_jsonl(out_shard, all_prompts)
     err_shard.write_text(json.dumps({"errors": errors}, indent=2), encoding="utf-8")
+    publish_cache(out_shard, digest)
+    publish_cache(err_shard, digest)
 
 
 def _select_repo_diverse(items: list[dict[str, Any]], target_n: int, seed: int) -> list[dict[str, Any]]:
@@ -382,6 +479,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"hf_pack_{args.run_tag}_"))
     try:
         adds: list[tuple[str, str]] = [(str(script_p), f"{prefix}/hf_pack_v43_p0.py")]
+        adds.append((str(script_p.with_name("artifact_cache.py")), f"{prefix}/artifact_cache.py"))
         for f in harness_dir.rglob("*.py"):
             if "__pycache__" in f.parts:
                 continue
@@ -477,9 +575,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # Sort deterministically & assign prompt_idx starting at 10000 (disjoint from v4.2 0..861!)
+    _validate_packs(new_core_tasks, all_new, all_errs)
     all_new.sort(key=lambda r: (r["instance_id"], bool(r["candidate_is_clean"])))
+    tasks_by_id = {t["instance_id"]: t for t in v43_tasks}
     for idx, pr in enumerate(all_new):
         pr["prompt_idx"] = 10000 + idx
+        pr["gold_visibility_audit"] = _audit_prompt(tasks_by_id[pr["instance_id"]], pr)
 
     out_dir = v4 / "prompts_v4_3"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -526,7 +627,6 @@ def cmd_run(args: argparse.Namespace) -> None:
     already_unlocked_v42 = {r["instance_id"] for r in l45_rows if not r["candidate_is_clean"]}
     hard_v42 = json.loads((v4 / "l4_1" / "datasets" / "hard_0_of_8_broken_tasks.json").read_text(encoding="utf-8"))["all_hard_tasks"]
     v42_prompts_by_idx = {int(r["prompt_idx"]): r for r in _load_jsonl(v4 / "prompts_v4_2" / "train_core_paired_p0.jsonl")}
-    v42_tasks_by_iid = {t["instance_id"]: t for t in v42_tasks}
 
     v42_rem_full: list[dict[str, Any]] = []
     v42_rem_other: list[dict[str, Any]] = []
@@ -535,8 +635,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         if iid in already_unlocked_v42:
             continue
         pr = v42_prompts_by_idx[int(h["prompt_idx"])]
-        vis = _check_gold_visibility(_extract_gold_py_files(v42_tasks_by_iid[iid].get("gold_patch", "")), pr["user_content"])
+        vis = _legacy_gold_visibility(_extract_gold_py_files(tasks_by_id[iid].get("gold_patch", "")), pr["user_content"])
         item = {"prompt_idx": int(h["prompt_idx"]), "instance_id": iid, "repo": h["repo"], "source_pool": "v42_0_of_8", "gold_visibility": vis}
+        item["gold_visibility_audit"] = _audit_prompt(tasks_by_id[iid], pr)
         if vis == "FULL_GOLD_FILE":
             v42_rem_full.append(item)
         else:
@@ -555,6 +656,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             "source_pool": "v43_new",
             "v43_tier": p.get("v43_tier", ""),
             "gold_visibility": p.get("gold_visibility", ""),
+            "gold_visibility_audit": p["gold_visibility_audit"],
         }
         for p in v43_hint_pick
     ] + v42_hint_pick
@@ -568,6 +670,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 "v42_count": len(v42_hint_pick),
                 "unique_repos": len({x["repo"].lower() for x in hint_roster}),
                 "visibility_counts": dict(Counter(x["gold_visibility"] for x in hint_roster)),
+                "visibility_audit_counts": dict(Counter(x["gold_visibility_audit"] for x in hint_roster)),
                 "tasks": hint_roster,
             },
             indent=2,
@@ -584,6 +687,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         "pack_errors": len(all_errs),
         "broken_visibility": dict(Counter(p["gold_visibility"] for p in brk_all)),
         "clean_visibility": dict(Counter(p["gold_visibility"] for p in cln_all)),
+        "broken_visibility_audit": dict(Counter(p["gold_visibility_audit"] for p in brk_all)),
+        "clean_visibility_audit": dict(Counter(p["gold_visibility_audit"] for p in cln_all)),
         "step1_rollout_prompts_total": len(step1_prompts),
         "step1_broken": len(step1_brk),
         "step1_clean": len(cln_all),
@@ -593,6 +698,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         "c2_hint_v43": len(v43_hint_pick),
         "c2_hint_v42": len(v42_hint_pick),
         "c2_hint_visibility": dict(Counter(x["gold_visibility"] for x in hint_roster)),
+        "c2_hint_visibility_audit": dict(Counter(x["gold_visibility_audit"] for x in hint_roster)),
         "errors_sample": all_errs[:10],
     }
     (out_dir / "v43_pack_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -617,9 +723,14 @@ def main() -> None:
     p2.add_argument("--job-dir", required=True)
     p2.add_argument("--shard-idx", type=int, required=True)
 
+    audit = sub.add_parser("audit-visibility", help="Recount archived C2 Train visibility locally, writing JSON to stdout")
+    audit.add_argument("--splits-dir", type=Path, default=Path.home() / ".halo_verifier_runs" / "splits_v4")
+
     args = ap.parse_args()
     if args.cmd == "run":
         cmd_run(args)
+    elif args.cmd == "audit-visibility":
+        print(json.dumps(audit_visibility(args.splits_dir), indent=2))
     else:
         _worker_pack(args)
 

@@ -28,6 +28,13 @@ from typing import Any
 
 from transformers import AutoTokenizer
 
+if __package__:
+    from .artifact_cache import cache_hit, generation_digest, publish_cache, validate_prompts, validate_rollouts
+    from .rollout_capture import capture_completion
+else:
+    from artifact_cache import cache_hit, generation_digest, publish_cache, validate_prompts, validate_rollouts
+    from rollout_capture import capture_completion
+
 _HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
 _HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
 PROMPT_DATE = "2026-12-08"
@@ -146,6 +153,11 @@ def main() -> None:
     model_specs = [tuple(x.split("=", 1)) for x in args.models_spec.split(",") if "=" in x]
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     items = [json.loads(ln) for ln in Path(args.prompts_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    validate_prompts(items)
+    if not model_specs or len({tag for tag, _ in model_specs}) != len(model_specs):
+        raise ValueError("Expected unique model tags")
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("Expected unique seeds")
     tpl_text = Path(args.template_path).read_text(encoding="utf-8")
 
     # Tokenize once with reference gpt-oss tokenizer (same vocab/specials across all BF16 checkpoints)
@@ -180,15 +192,25 @@ def main() -> None:
         expected_rows = len(items) * len(seeds)
         m_out = out_dir / f"model_{tag}.jsonl"
         all_out_files.append(m_out)
-        if m_out.is_file() and sum(1 for ln in m_out.read_text(encoding="utf-8").splitlines() if ln.strip()) == expected_rows:
-            print(f"[RESUME] Model {tag} already complete ({expected_rows} rows) -> skipping.", flush=True)
-            sample_idx_counter += len(seeds)
-            continue
-
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from peft_merge_fast import materialize_model_if_adapter
 
         served_model_id, is_tmp_merged = materialize_model_if_adapter(model_id, tag)
+        jobs = [(it, sample_idx_counter + offset) for offset in range(len(seeds)) for it in items]
+        digest = generation_digest(
+            served_model_id, items, tpl_text,
+            {**vars(args), "tag": tag, "offset": sample_idx_counter, "rendered_ids": rendered_ids},
+            [Path(__file__), Path(__file__).with_name("peft_merge_fast.py")],
+        )
+        if cache_hit(m_out, digest):
+            with m_out.open(encoding="utf-8") as fh:
+                validate_rollouts((json.loads(line) for line in fh), jobs, model_id)
+            if is_tmp_merged:
+                shutil.rmtree(served_model_id, ignore_errors=True)
+            telemetry["models"][tag] = {"model": model_id, "cached": True, "rows": expected_rows}
+            print(f"[RESUME] Verified {expected_rows} rows for {tag}.", flush=True)
+            sample_idx_counter += len(seeds)
+            continue
         vllm_cmd = [
             "vllm", "serve", served_model_id,
             "--host", "127.0.0.1",
@@ -232,6 +254,7 @@ def main() -> None:
                         "repetition_penalty": 1.0,
                         "stop_token_ids": stop_ids,
                         "skip_special_tokens": False,
+                        "return_token_ids": True,
                         "seed": seed_val * 100003 + p_idx,
                         **ban_extra,
                     }
@@ -247,6 +270,7 @@ def main() -> None:
                     hit_max = (finish_reason == "length") or (out_tok >= args.max_new_tokens)
                     parsed = parse_harmony_output(raw_text, hit_max)
                     return {
+                        **capture_completion(body, resp),
                         "prompt_idx": p_idx,
                         "sample_idx": s_idx,
                         "seed": seed_val,
@@ -290,7 +314,9 @@ def main() -> None:
             with tmp_p.open("w", encoding="utf-8") as fh:
                 for r in recs:
                     fh.write(json.dumps(r) + "\n")
+            validate_rollouts(recs, jobs, model_id)
             m_out.write_bytes(tmp_p.read_bytes())
+            publish_cache(m_out, digest)
 
             dt = time.monotonic() - t_gen0
             tot_out = sum(r["output_tokens"] for r in recs)

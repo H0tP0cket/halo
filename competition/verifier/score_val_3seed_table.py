@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import random
 import sys
@@ -19,8 +20,34 @@ if str(_THIS_DIR) not in sys.path:
 from eval_funnel_report import detect_loop  # noqa: E402
 
 
-def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+def _load_spec(spec: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    paths, _, tag = spec.partition("|")
+    rows = []
+    files = []
+    for filename in paths.split("+"):
+        path = Path(filename.strip()).expanduser()
+        digest = hashlib.sha256()
+        start = len(rows)
+        with path.open("rb") as stream:
+            for line in stream:
+                digest.update(line)
+                if line.strip():
+                    row = json.loads(line)
+                    if not tag or row.get("model_tag") == tag:
+                        rows.append(row)
+        if len(rows) == start:
+            raise ValueError(f"No grades for model tag {tag!r} in {path}")
+        files.append({"path": str(path), "sha256": digest.hexdigest(), "rows": len(rows) - start})
+    if len({r.get("model_tag") for r in rows}) != 1:
+        raise ValueError("Multiple model tags in one scorecard label. Select one with |model_tag.")
+    models = {}
+    for r in rows:
+        seed, model = int(r["seed"]), r["model"]
+        if not model or models.setdefault(seed, model) != model:
+            raise ValueError(f"Missing or conflicting model IDs within seed {seed}")
+    if len(set(models.values())) > 1:
+        warnings.warn(f"Model IDs vary by seed. Verify checkpoint parity before comparing: {models}", stacklevel=2)
+    return rows, {"files": files, "model_tag": rows[0].get("model_tag"), "model_by_seed": models}
 
 
 def _strict_finished(r: dict[str, Any]) -> bool:
@@ -70,7 +97,16 @@ def _precompute(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         is_oh = (not is_c) and ("openhands" in str(r.get("candidate_source") or "").lower())
         asserts = _count_asserts(str(r.get("extracted_code") or "")) if (val and not is_c) else 0
         out.append({
-            "key": (int(r["prompt_idx"]), int(r.get("seed") or r.get("sample_idx", 0))),
+            "key": (int(r["prompt_idx"]), int(r["seed"])),
+            "identity": {
+                field: r[field]
+                for field in (
+                    "instance_id", "repo", "candidate_is_clean", "candidate_source",
+                    "candidate_patch_sha256", "pack_sha256", "arm", "grader_mode",
+                )
+            },
+            "prompt_token_ids_sha256": r.get("prompt_token_ids_sha256"),
+            "sampling_seed": r.get("sampling_seed"),
             "repo": str(r["repo"]).lower(),
             "is_c": is_c,
             "is_oh": is_oh,
@@ -142,14 +178,71 @@ def _agg(pre: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def paired_ci(pre_a: list[dict[str, Any]], pre_b: list[dict[str, Any]], n_boot: int = 2000, seed: int = 42) -> dict[str, Any]:
-    by_a = {x["key"]: x for x in pre_a}
-    by_b = {x["key"]: x for x in pre_b}
-    keys = sorted(set(by_a) & set(by_b))
+def _index(pre: list[dict[str, Any]]) -> dict[tuple[int, int], dict[str, Any]]:
+    """Require one clean and one broken prompt per issue, each scored exactly once per seed."""
+    if not pre:
+        raise ValueError("Empty scorecard input")
+    by_key = {}
+    identity_by_prompt = {}
+    token_hashes = {}
+    prompt_by_side = {}
+    seeds = set()
+    for row in pre:
+        prompt, seed = row["key"]
+        if (prompt, seed) in by_key:
+            raise ValueError(f"Duplicate scorecard key prompt_idx={prompt}, seed={seed}")
+        by_key[prompt, seed] = row
+        seeds.add(seed)
+        identity = row["identity"]
+        if not isinstance(identity["candidate_is_clean"], bool) or any(
+            not value for field, value in identity.items() if field != "candidate_is_clean"
+        ):
+            raise ValueError(f"Incomplete provenance for prompt {prompt}")
+        if identity_by_prompt.setdefault(prompt, identity) != identity:
+            raise ValueError(f"Prompt {prompt} changed identity across seeds")
+        token_hash = row["prompt_token_ids_sha256"]
+        if token_hash and token_hashes.setdefault(prompt, token_hash) != token_hash:
+            raise ValueError(f"Rendered prompt {prompt} changed across seeds")
+        side = (identity["instance_id"], row["is_c"])
+        if prompt_by_side.setdefault(side, prompt) != prompt:
+            raise ValueError(f"Duplicate prompt for issue and side {side}")
+    for issue, clean in prompt_by_side:
+        if (issue, not clean) not in prompt_by_side:
+            raise ValueError(f"Missing paired candidate for {issue}")
+    for prompt in identity_by_prompt:
+        for seed in seeds:
+            if (prompt, seed) not in by_key:
+                raise ValueError(f"Missing scorecard key prompt_idx={prompt}, seed={seed}")
+    return by_key
+
+
+def paired_ci(
+    pre_a: list[dict[str, Any]], pre_b: list[dict[str, Any]], n_boot: int = 2000, seed: int = 42,
+    *, allow_seed_subset: bool = False,
+) -> dict[str, Any]:
+    by_a, by_b = _index(pre_a), _index(pre_b)
+    seeds_a, seeds_b = {s for _, s in by_a}, {s for _, s in by_b}
+    shared = seeds_a & seeds_b
+    if seeds_a != seeds_b:
+        if not allow_seed_subset or not (seeds_a <= seeds_b or seeds_b <= seeds_a):
+            raise ValueError(f"Different seed sets: {sorted(seeds_a)} vs {sorted(seeds_b)}. "
+                             "Use --allow-seed-subset only for a planned subset.")
+        warnings.warn(f"Paired comparison restricted to seeds {sorted(shared)}", stacklevel=2)
+    keys_a = {k for k in by_a if k[1] in shared}
+    keys_b = {k for k in by_b if k[1] in shared}
+    if keys_a != keys_b:
+        raise ValueError(f"Mismatched paired keys, first differing key {min(keys_a ^ keys_b)}")
+    keys = sorted(keys_a)
     by_repo: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
     bf_brk_g = bf_brk_l = bf_cln_g = bf_cln_l = bf_n = 0
     for k in keys:
         a, b = by_a[k], by_b[k]
+        if a["identity"] != b["identity"]:
+            fields = [f for f, value in a["identity"].items() if b["identity"][f] != value]
+            raise ValueError(f"Different prompt provenance at key {k}: {fields}")
+        for field in ("prompt_token_ids_sha256", "sampling_seed"):
+            if a[field] is not None and b[field] is not None and a[field] != b[field]:
+                raise ValueError(f"Different {field} at key {k}")
         by_repo[a["repo"]].append((a, b))
         if a["fin"] and b["fin"]:
             bf_n += 1
@@ -179,6 +272,7 @@ def paired_ci(pre_a: list[dict[str, Any]], pre_b: list[dict[str, Any]], n_boot: 
     ma_all, mb_all = _agg([by_a[k] for k in keys]), _agg([by_b[k] for k in keys])
     out: dict[str, Any] = {
         "n_paired": len(keys),
+        "paired_seeds": sorted(shared),
         "n_repos": len(repos),
         "both_fin": {
             "n": bf_n,
@@ -199,32 +293,42 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Fast exact 7-metric scorecard for locked Val / Train-Dev.")
     ap.add_argument("--specs", required=True, help="Comma-separated label=path1+path2[|model_tag] specs")
     ap.add_argument("--compare", default="", help="Optional comma-separated A:B pairs")
+    ap.add_argument("--allow-seed-subset", action="store_true", help="Pair a planned subset of complete seeds.")
+    ap.add_argument("--expected-prompts", type=int, help="Require this many prompts per seed in every model.")
+    ap.add_argument("--expected-seeds", type=int, nargs="+", help="Require exactly these seeds in every model.")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
     by_label: dict[str, list[dict[str, Any]]] = {}
+    provenance = {}
     for spec in args.specs.split(","):
         spec = spec.strip()
         if not spec:
             continue
         label, rest = spec.split("=", 1)
-        mtag = None
-        if "|" in rest:
-            rest, mtag = rest.rsplit("|", 1)
-        rows: list[dict[str, Any]] = []
-        for p_s in rest.split("+"):
-            for r in _load_jsonl(Path(p_s.strip()).expanduser()):
-                if mtag is None or r.get("model_tag") == mtag:
-                    rows.append(r)
-        dedup = {(int(r["prompt_idx"]), int(r.get("seed") or r.get("sample_idx", 0))): r for r in rows}
-        by_label[label] = _precompute(list(dedup.values()))
+        if not label or label in by_label:
+            raise ValueError(f"Empty or duplicate model label {label!r}")
+        rows, provenance[label] = _load_spec(rest)
+        pre = _precompute(rows)
+        keys = _index(pre)
+        seeds = {s for _, s in keys}
+        if args.expected_seeds and seeds != set(args.expected_seeds):
+            raise ValueError(f"{label}: expected seeds {args.expected_seeds}, got {sorted(seeds)}")
+        n_prompts = len({p for p, _ in keys})
+        if args.expected_prompts is not None and n_prompts != args.expected_prompts:
+            raise ValueError(f"{label}: expected {args.expected_prompts} prompts per seed, got {n_prompts}")
+        by_label[label] = pre
 
-    report: dict[str, Any] = {"models": {lb: _agg(pre) for lb, pre in by_label.items()}, "comparisons": {}}
+    if not by_label:
+        raise ValueError("Provide at least one model spec")
+    report: dict[str, Any] = {"models": {lb: _agg(pre) for lb, pre in by_label.items()}, "comparisons": {}, "inputs": provenance}
     for pair in args.compare.split(","):
         pair = pair.strip()
-        if ":" in pair:
+        if pair:
             la, lb = pair.split(":", 1)
-            report["comparisons"][f"{lb}_vs_{la}"] = paired_ci(by_label[la], by_label[lb])
+            report["comparisons"][f"{lb}_vs_{la}"] = paired_ci(
+                by_label[la], by_label[lb], allow_seed_subset=args.allow_seed_subset
+            )
 
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

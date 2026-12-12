@@ -133,6 +133,8 @@ def main() -> None:
                     "arm": "pre_plus_diff",
                     "total_tokens": pack.total_tokens,
                     "pack_sha256": pack.pack_sha256,
+                    "included_files": pack.included_files,
+                    "truncated_files": pack.truncated_files,
                     "system_content": pack.prompt_messages[0]["content"],
                     "user_content": pack.prompt_messages[1]["content"],
                     "split_partition": "train_dev" if is_dev else "train_core",

@@ -22,6 +22,8 @@ VOL_NAME = "halo-verifier-vol"
 app = modal.App("halo-verifier-vllm-eval-val")
 image = modal.Image.from_registry(VLLM_IMAGE).entrypoint([])
 if modal.is_local():
+    for filename in ("artifact_cache.py", "rollout_capture.py", "peft_merge_fast.py"):
+        image = image.add_local_file(str(Path(__file__).with_name(filename)), remote_path=f"/workspace/{filename}")
     image = (
         image.add_local_file(
             str(Path(__file__).resolve().parent / "vllm_eval_runner.py"),

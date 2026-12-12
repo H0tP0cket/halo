@@ -29,6 +29,8 @@ VOL_NAME = "halo-verifier-vol"
 app = modal.App("halo-verifier-vllm-rollouts-l4")
 image = modal.Image.from_registry(VLLM_IMAGE).entrypoint([])
 if modal.is_local():
+    for filename in ("artifact_cache.py", "rollout_capture.py", "modal_vllm_rollouts_l4.py"):
+        image = image.add_local_file(str(Path(__file__).with_name(filename)), remote_path=f"/workspace/{filename}")
     image = image.add_local_file(
         str(Path(__file__).resolve().parent / "harness" / "gpt-oss-harmony-verifier.jinja"),
         remote_path="/workspace/gpt-oss-harmony-verifier.jinja",
@@ -69,28 +71,32 @@ def run_rollout_shard(
 ) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
+    sys.path.insert(0, "/workspace")
+    from artifact_cache import cache_hit, generation_digest, publish_cache, rollout_jobs, validate_rollouts
+    from rollout_capture import capture_completion
+
     vol.reload()
     out_dir = Path(f"/vol/l4_rollouts/{run_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
     os.makedirs("/vol/hf_cache", exist_ok=True)
     os.environ["HF_HOME"] = "/vol/hf_cache"
 
-    # Expand exact jobs for this shard
-    jobs: list[tuple[dict[str, Any], int]] = []
-    for pr in prompts_subset:
-        k_val = int(pr["k_override"]) if "k_override" in pr else (k_clean if pr.get("candidate_is_clean") else k_broken)
-        for s_idx in range(k_val):
-            jobs.append((pr, s_idx))
-
+    jobs = rollout_jobs(prompts_subset, k_broken, k_clean)
     shard_out = out_dir / f"shard_{shard_idx}.jsonl"
-    if shard_out.is_file():
-        n_done = sum(1 for ln in shard_out.read_text(encoding="utf-8").splitlines() if ln.strip())
-        if n_done == len(jobs):
-            print(f"[SHARD {shard_idx}] Already complete ({n_done} rows) -> skipping.", flush=True)
-            return {"shard_idx": shard_idx, "n_rows": n_done, "skipped": True, "shard_path": str(shard_out)}
+    template = Path("/workspace/gpt-oss-harmony-verifier.jinja").read_text(encoding="utf-8")
+    digest = generation_digest(
+        model_id, prompts_subset, template,
+        {"model": model_id, "k": [k_broken, k_clean], "tokens": max_new_tokens, "thinking": thinking_token_budget,
+         "temperature": temperature, "top_p": top_p, "seed": seed_base, "concurrency": concurrency, "image": VLLM_IMAGE},
+        [Path("/workspace/modal_vllm_rollouts_l4.py")],
+    )
+    if cache_hit(shard_out, digest):
+        with shard_out.open(encoding="utf-8") as fh:
+            validate_rollouts((json.loads(line) for line in fh), jobs, model_id)
+        return {"shard_idx": shard_idx, "n_rows": len(jobs), "skipped": True, "shard_path": str(shard_out)}
 
     tok = AutoTokenizer.from_pretrained(model_id)
-    tok.chat_template = Path("/workspace/gpt-oss-harmony-verifier.jinja").read_text(encoding="utf-8")
+    tok.chat_template = template
     stop_ids = sorted({
         tid
         for st in ("<|return|>", "<|endoftext|>")
@@ -219,6 +225,7 @@ def run_rollout_shard(
                 "repetition_penalty": 1.0,
                 "stop_token_ids": stop_ids,
                 "skip_special_tokens": False,
+                "return_token_ids": True,
                 "seed": seed_base * 100003 + p_idx * 101 + s_idx,
                 **ban_extra,
             }
@@ -234,6 +241,7 @@ def run_rollout_shard(
             hit_max = (fr == "length") or (out_tok >= max_new_tokens)
             parsed = parse_harmony(raw_text, hit_max)
             return {
+                **capture_completion(body, resp),
                 "prompt_idx": p_idx,
                 "sample_idx": s_idx,
                 "instance_id": str(pr["instance_id"]),
@@ -273,7 +281,9 @@ def run_rollout_shard(
         with tmp_p.open("w", encoding="utf-8") as fh:
             for r in recs:
                 fh.write(json.dumps(r) + "\n")
+        validate_rollouts(recs, jobs, model_id)
         shard_out.write_bytes(tmp_p.read_bytes())
+        publish_cache(shard_out, digest)
         vol.commit()
 
         dt = time.monotonic() - t_gen
@@ -316,6 +326,10 @@ def main(
     concurrency: int = 96,
 ) -> None:
     prompts = [json.loads(ln) for ln in Path(prompts_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from artifact_cache import validate_prompts
+
+    validate_prompts(prompts)
     # Balance broken & clean evenly across GPU shards
     n_shards = max(1, min(n_gpus, len(prompts)))
     shards: list[list[dict[str, Any]]] = [[] for _ in range(n_shards)]

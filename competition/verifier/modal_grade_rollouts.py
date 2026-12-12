@@ -11,7 +11,7 @@ Fixes all forensic audit findings:
   - Unconditionally marks `finish_reason == "length"` / `truncated_length` as `TRUNCATED (-0.5)`.
   - Hands raw `content` cleanly to `VerifierGrader` (preserving `ast_antihack`'s `multiple_test_code_blocks`
     guard and `<think>` stripping).
-  - Deduplicates input rollouts by `(prompt_idx, sample_idx)` (preferring `ok=True`), parameterizes `--arm`
+  - Rejects duplicate `(prompt_idx, sample_idx)` keys, parameterizes `--arm`
     and `--mode` (`gold_and_candidate` vs `base_plus_gold` for truly patch-blind `none` control),
     and fails loudly on unmatched `instance_id`s.
 """
@@ -19,11 +19,17 @@ Fixes all forensic audit findings:
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 import modal
+
+_VERIFIER = Path(__file__).resolve().parent if modal.is_local() else Path("/workspace/competition/verifier")
+sys.path.insert(0, str(_VERIFIER))
+from artifact_cache import publish_cache
+from grading_cache import cached_grades, grading_digest, load_rollouts, load_tasks, validate_grades
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
 VOL_NAME = "halo-verifier-vol"
@@ -61,13 +67,11 @@ def grade_shard(
     import secrets
     import shutil
     import subprocess
-    import sys
     import tarfile
     import tempfile
     import time
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    sys.path.insert(0, "/workspace/competition/verifier")
     from harness import REWARD_TABLE
     from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, ProvisionedVariant
     from harness.grader import ExecutionCache, Outcome, VerifierGrader, format_error_summary
@@ -80,30 +84,37 @@ def grade_shard(
     from harness.task_records import held_patches
 
     vol.reload()
-    expected_rows = sum(len(b["rollouts"]) for b in task_groups)
+    expected = [r for b in task_groups for r in b["rollouts"]]
+    snap_dirs = (Path("/vol/splits_v2/snapshots_all"), Path("/vol/splits_v2/test_snapshots"))
+    arm_tag = "diff" if arm == "diff_issue_first" else arm
+    pfile = Path(f"/vol/{splits_name}/{split_prefix}_prompts_{arm_tag}.jsonl")
+    prompts = pfile if check_gold_leak and pfile.is_file() else None
     cache_p = Path(f"/vol/grade_cache/{cache_tag}/shard_{shard_idx}.jsonl") if cache_tag else None
-    if cache_p is not None and cache_p.is_file():
-        cached = [json.loads(ln) for ln in cache_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(cached) == expected_rows:
-            print(f"[GRADE SHARD {shard_idx}] Cache hit ({len(cached)} rows) -> skipping.", flush=True)
+    if cache_p is not None:
+        digest = grading_digest(
+            task_groups, worker=_VERIFIER / "modal_grade_rollouts.py", harness=_VERIFIER / "harness",
+            snapshot_dirs=snap_dirs, image=HALO_IMAGE, mode="grade", grader_mode=grader_mode,
+            check_gold_leak=check_gold_leak, prompts=prompts, arm=arm, split_prefix=split_prefix, splits_name=splits_name,
+        )
+        cached = cached_grades(cache_p, digest, expected)
+        if cached is not None:
+            print(f"[GRADE SHARD {shard_idx}] Verified cache hit ({len(cached)} rows).", flush=True)
             return cached
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
-    snap_dirs = (Path("/vol/splits_v2/snapshots_all"), Path("/vol/splits_v2/test_snapshots"))
     import importlib.metadata as _im
     halo_excludes_p = Path(f"/tmp/halo_excludes_grd_{shard_idx}.txt")
     halo_pkgs = sorted({d.metadata["Name"].strip().lower().replace("_", "-") for d in _im.distributions() if d.metadata.get("Name")})
     halo_excludes_p.write_text("\n".join(halo_pkgs) + "\n", encoding="utf-8")
 
     prompt_text_by_idx: dict[int, str] = {}
-    if check_gold_leak:
-        arm_tag = "diff" if arm == "diff_issue_first" else arm
-        pfile = Path(f"/vol/{splits_name}/{split_prefix}_prompts_{arm_tag}.jsonl")
-        if pfile.is_file():
-            for ln in pfile.read_text(encoding="utf-8").splitlines():
-                if ln.strip():
-                    pr = json.loads(ln)
-                    prompt_text_by_idx[int(pr["prompt_idx"])] = str(pr.get("user_content") or "")
+    if prompts is not None:
+        for ln in prompts.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                pr = json.loads(ln)
+                if int(pr["prompt_idx"]) in prompt_text_by_idx:
+                    raise ValueError(f"Duplicate prompt index {pr['prompt_idx']} in {prompts}")
+                prompt_text_by_idx[int(pr["prompt_idx"])] = str(pr.get("user_content") or "")
 
     def grade_one_task(bundle: dict[str, Any]) -> list[dict[str, Any]]:
         task = bundle["task"]
@@ -325,7 +336,7 @@ def grade_shard(
                 })
             return out_rows
         except Exception as exc:
-            for r in rollouts:
+            for r in rollouts[len(out_rows):]:
                 out_rows.append({
                     **r,
                     "grader_mode": grader_mode,
@@ -363,11 +374,13 @@ def grade_shard(
                     f"{time.monotonic() - t0:.0f}s",
                     flush=True,
                 )
+    validate_grades(graded, expected)
     if cache_p is not None:
         cache_p.parent.mkdir(parents=True, exist_ok=True)
         with cache_p.open("w", encoding="utf-8") as fh:
             for r in graded:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        publish_cache(cache_p, digest)
         vol.commit()
     return graded
 
@@ -385,22 +398,12 @@ def main(
     splits_name: str = "splits_v3",
     cache_tag: str = "",
 ) -> None:
-    tasks = {r["instance_id"]: r for r in (json.loads(ln) for ln in Path(tasks_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())}
-
-    # Deduplicate by (prompt_idx, sample_idx), preferring ok=True (then latest line)
-    dedup: dict[tuple[int, int], dict[str, Any]] = {}
-    for ln in Path(rollouts_jsonl).read_text(encoding="utf-8").splitlines():
-        if not ln.strip():
-            continue
-        row = json.loads(ln)
-        key = (int(row["prompt_idx"]), int(row.get("sample_idx", 0)))
-        prev = dedup.get(key)
-        if prev is None or (not prev.get("ok") and row.get("ok")) or (prev.get("ok") == row.get("ok")):
-            dedup[key] = row
+    tasks = load_tasks(Path(tasks_jsonl))
+    rollouts = load_rollouts(Path(rollouts_jsonl))
 
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     missing_iids: set[str] = set()
-    for row in dedup.values():
+    for row in rollouts:
         iid = row["instance_id"]
         if iid not in tasks:
             missing_iids.add(iid)
@@ -433,6 +436,7 @@ def main(
     ):
         all_graded.extend(res)
 
+    validate_grades(all_graded, rollouts)
     all_graded.sort(key=lambda r: (int(r["prompt_idx"]), int(r.get("sample_idx", 0))))
     out_p = Path(out_jsonl)
     out_p.parent.mkdir(parents=True, exist_ok=True)

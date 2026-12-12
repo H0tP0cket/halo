@@ -27,6 +27,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .artifact_cache import cache_hit, generation_digest, publish_cache, rollout_jobs, validate_prompts, validate_rollouts
+    from .rollout_capture import capture_completion
+else:
+    from artifact_cache import cache_hit, generation_digest, publish_cache, rollout_jobs, validate_prompts, validate_rollouts
+    from rollout_capture import capture_completion
+
 DEFAULT_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
 BUCKET_ID = "sidsri06/halo-runs"
 
@@ -90,20 +97,22 @@ def _worker_rollout(args: argparse.Namespace) -> None:
     prompts_subset = _load_jsonl(job_dir / f"in_shard_{args.shard_idx}.jsonl")
     tpl_text = (job_dir / "gpt-oss-harmony-verifier.jinja").read_text(encoding="utf-8")
 
-    jobs: list[tuple[dict[str, Any], int]] = []
-    for pr in prompts_subset:
-        k_val = int(pr["k_override"]) if "k_override" in pr else (args.k_clean if pr.get("candidate_is_clean") else args.k_broken)
-        for s_idx in range(k_val):
-            jobs.append((pr, s_idx))
-
-    if out_shard.is_file() and len(_load_jsonl(out_shard)) == len(jobs):
-        print(f"[HF ROLLOUT SHARD {args.shard_idx}] Already complete ({len(jobs)} rows) -> skipping.", flush=True)
-        return
+    jobs = rollout_jobs(prompts_subset, args.k_broken, args.k_clean)
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from peft_merge_fast import materialize_model_if_adapter
 
     served_model_id, is_tmp_merged = materialize_model_if_adapter(args.model_id, f"roll_{args.shard_idx}")
+    digest = generation_digest(
+        served_model_id, prompts_subset, tpl_text, vars(args),
+        [Path(__file__), Path(__file__).with_name("peft_merge_fast.py")],
+    )
+    if cache_hit(out_shard, digest):
+        validate_rollouts(_load_jsonl(out_shard), jobs, args.model_id)
+        if is_tmp_merged:
+            shutil.rmtree(served_model_id, ignore_errors=True)
+        print(f"[HF ROLLOUT SHARD {args.shard_idx}] Verified {len(jobs)} cached rows.", flush=True)
+        return
     tok = AutoTokenizer.from_pretrained(served_model_id)
     tok.chat_template = tpl_text
     stop_ids = sorted({
@@ -195,6 +204,7 @@ def _worker_rollout(args: argparse.Namespace) -> None:
                 "stop_token_ids": stop_ids,
                 "skip_special_tokens": False,
                 "include_stop_str_in_output": True,
+                "return_token_ids": True,
                 "seed": seed_val,
                 **ban_extra,
             }
@@ -215,6 +225,7 @@ def _worker_rollout(args: argparse.Namespace) -> None:
             hit_max = fin == "length" or out_tok >= args.max_new_tokens
             parsed = _parse_harmony(raw_txt, hit_max)
             return {
+                **capture_completion(body, data),
                 "ok": True,
                 "prompt_idx": pidx,
                 "sample_idx": s_idx,
@@ -251,7 +262,9 @@ def _worker_rollout(args: argparse.Namespace) -> None:
                     tot_ot = sum(r["output_tokens"] for r in recs)
                     print(f"[HF ROLLOUT SHARD {args.shard_idx}] {done}/{len(jobs)} | {tot_ot/dt:.0f} out tok/s", flush=True)
         recs.sort(key=lambda r: (r["prompt_idx"], r["sample_idx"]))
+        validate_rollouts(recs, jobs, args.model_id)
         _write_jsonl(out_shard, recs)
+        publish_cache(out_shard, digest)
         print(f"[HF ROLLOUT SHARD {args.shard_idx}] Saved {len(recs)} rows -> {out_shard} ({time.monotonic()-t0:.1f}s)", flush=True)
     finally:
         proc.terminate()
@@ -277,6 +290,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         bucket_id=BUCKET_ID,
         add=[
             (str(script_dir / "vllm_eval_runner.py"), f"{prefix}/vllm_eval_runner.py"),
+            (str(script_dir / "artifact_cache.py"), f"{prefix}/artifact_cache.py"),
+            (str(script_dir / "rollout_capture.py"), f"{prefix}/rollout_capture.py"),
             (str(script_dir / "peft_merge_fast.py"), f"{prefix}/peft_merge_fast.py"),
             (str(script_dir / "harness" / "gpt-oss-harmony-verifier.jinja"), f"{prefix}/gpt-oss-harmony-verifier.jinja"),
             (str(args.prompts_jsonl.expanduser().resolve()), f"{prefix}/prompts.jsonl"),
@@ -363,6 +378,7 @@ def cmd_rollouts(args: argparse.Namespace) -> None:
     api = HfApi(token=token)
 
     prompts = _load_jsonl(args.prompts_jsonl)
+    validate_prompts(prompts)
     n_gpus = max(1, min(args.n_gpus, len(prompts)))
     shards: list[list[dict[str, Any]]] = [[] for _ in range(n_gpus)]
     for i, pr in enumerate(prompts):
@@ -375,6 +391,8 @@ def cmd_rollouts(args: argparse.Namespace) -> None:
     try:
         adds = [
             (str(script_p), f"{prefix}/hf_vllm_runner.py"),
+            (str(script_p.parent / "artifact_cache.py"), f"{prefix}/artifact_cache.py"),
+            (str(script_p.parent / "rollout_capture.py"), f"{prefix}/rollout_capture.py"),
             (str(script_p.parent / "peft_merge_fast.py"), f"{prefix}/peft_merge_fast.py"),
             (str(tpl_p), f"{prefix}/gpt-oss-harmony-verifier.jinja"),
         ]
@@ -473,6 +491,7 @@ def cmd_rollouts(args: argparse.Namespace) -> None:
         for i in range(n_gpus):
             merged.extend(_load_jsonl(dl / f"shard_{i}.jsonl"))
         merged.sort(key=lambda r: (int(r["prompt_idx"]), int(r["sample_idx"])))
+        validate_rollouts(merged, rollout_jobs(prompts, args.k_broken, args.k_clean), args.model_id)
         _write_jsonl(args.out_jsonl, merged)
         print(f"[HF ROLLOUTS {args.run_tag}] Merged {len(merged)} rows -> {args.out_jsonl}", flush=True)
     finally:

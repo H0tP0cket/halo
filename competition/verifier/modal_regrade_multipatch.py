@@ -7,12 +7,17 @@ written without seeing the patch is checked against the broken patch for the fir
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 import modal
+
+sys.path.insert(0, str(Path(__file__).resolve().parent) if modal.is_local() else "/workspace/competition/verifier")
+from grading_cache import load_rollouts, load_tasks, validate_grades
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
 VOL_NAME = "halo-verifier-vol"
@@ -34,16 +39,13 @@ vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 @app.function(image=image, cpu=8.0, memory=24576, timeout=1800, volumes={"/vol": vol})
 def regrade_shard(shard_idx: int, task_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return one row per winner with its PASS / FAIL / ERROR outcome on each available variant slot."""
-    import hashlib
     import shutil
     import subprocess
-    import sys
     import tarfile
     import tempfile
     import time
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    sys.path.insert(0, "/workspace/competition/verifier")
     from harness.env_provisioner import EnvProvisioner
     from harness.grader import ExecutionCache, VerifierGrader
 
@@ -226,16 +228,10 @@ def main(
     limit_tasks: int = 0,
 ) -> None:
     """`graded_jsonl` is a comma-separated list of graded rollout files; each file's stem tags its rows."""
-    tasks = {
-        r["instance_id"]: r
-        for r in (json.loads(ln) for ln in Path(tasks_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())
-    }
+    tasks = load_tasks(Path(tasks_jsonl))
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for path in (Path(p.strip()).expanduser() for p in graded_jsonl.split(",") if p.strip()):
-        for ln in path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            row = json.loads(ln)
+        for row in load_rollouts(path):
             if row.get("tier") not in WINNER_TIERS or not row.get("extracted_code"):
                 continue
             if row["instance_id"] not in tasks:
@@ -249,6 +245,7 @@ def main(
                 "candidate_is_clean": bool(row["candidate_is_clean"]),
                 "tier": row["tier"],
                 "cand_outcome": row.get("cand_outcome", ""),
+                "code_sha256": hashlib.sha256(row["extracted_code"].encode()).hexdigest(),
                 "extracted_code": row["extracted_code"],
             })
 
@@ -256,6 +253,8 @@ def main(
     if limit_tasks > 0:
         task_ids = task_ids[:limit_tasks]
     bundles = [{"task": tasks[iid], "winners": by_task[iid]} for iid in task_ids]
+    expected = [r for b in bundles for r in b["winners"]]
+    validate_grades(expected, expected, regrade=True)
     shards: list[list[dict[str, Any]]] = [[] for _ in range(max(1, min(n_shards, len(bundles))))]
     for i, b in enumerate(bundles):
         shards[i % len(shards)].append(b)
@@ -264,6 +263,7 @@ def main(
     rows: list[dict[str, Any]] = []
     for res in regrade_shard.map(list(range(len(shards))), shards):
         rows.extend(res)
+    validate_grades(rows, expected, regrade=True)
     rows.sort(key=lambda r: (r["src"], r["prompt_idx"], r["sample_idx"]))
 
     out_p = Path(out_jsonl).expanduser()
