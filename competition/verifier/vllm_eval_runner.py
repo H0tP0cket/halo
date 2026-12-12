@@ -7,14 +7,14 @@ Enforces ONE locked deployment contract across every evaluated model:
   - `temperature = 0.6`, `top_p = 0.95`, `top_k = -1`, `min_p = 0.0`, `repetition_penalty = 1.0`
   - `stop_token_ids = [199999, 200002]` (`<|endoftext|>`, `<|return|>`)
   - `<|call|>` (`200012`) banned via `logit_bias: {"200012": -100.0}` (with `bad_words` fallback)
-  - Per-prompt deterministic seed `seed + prompt_idx` (invariant to concurrency & batch order!)
+  - Per-prompt deterministic seed `seed * 100003 + prompt_idx` (invariant to concurrency & batch order!)
   - Per-model checkpointing to `/vol/.../model_{tag}.jsonl` (skips already-completed tags on resume)
 """
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -84,7 +84,9 @@ def post_completion(base_url: str, body: dict[str, Any], timeout_s: int = 600) -
         return json.loads(resp.read().decode("utf-8"))
 
 
-def detect_ban_mode(base_url: str, model_id: str, call_tid: int, stop_ids: list[int]) -> tuple[str, dict[str, Any]]:
+def detect_ban_mode(
+    base_url: str, model_id: str, call_tid: int, stop_ids: list[int], *, require_logit_bias: bool = False
+) -> tuple[str, dict[str, Any]]:
     base_probe = {
         "model": model_id,
         "prompt": [200006, 173781, 200005, 35644, 200008],
@@ -109,6 +111,8 @@ def detect_ban_mode(base_url: str, model_id: str, call_tid: int, stop_ids: list[
             return mode, extra
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            if require_logit_bias:
+                raise RuntimeError(f"vLLM rejected the validation logit_bias setting: {err_body}") from exc
             print(f"[vLLM] Probe mode={mode} rejected (HTTP {exc.code}): {err_body}", flush=True)
     raise RuntimeError("All vLLM completion probes failed")
 
@@ -126,7 +130,14 @@ def main() -> None:
     ap.add_argument("--seeds", default="42", help="Comma-separated integer seeds")
     ap.add_argument("--concurrency", type=int, default=64)
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--submission-parity", action="store_true", help="Require the validation engine and token controls.")
+    ap.add_argument("--parser-plugin", default="/opt/gpt_oss_reasoning_parser.py")
     args = ap.parse_args()
+    parser_plugin = Path(args.parser_plugin)
+    if args.submission_parity:
+        version = importlib.metadata.version("vllm")
+        if version.split("+")[0] != "0.32.0" or not parser_plugin.is_file():
+            raise RuntimeError(f"Expected Halo vLLM 0.32.0 and GPT-OSS parser, got {version=} {parser_plugin=}")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -151,6 +162,8 @@ def main() -> None:
     })
     call_tid = int(tok.convert_tokens_to_ids("<|call|>"))
 
+    if args.submission_parity and (stop_ids != [199999, 200002] or call_tid != 200012):
+        raise ValueError(f"Unexpected GPT-OSS vocabulary: {stop_ids=} {call_tid=}")
     print(f"[INIT] n_prompts={len(items)} seeds={seeds} models={model_specs} stop_ids={stop_ids} call_tid={call_tid}", flush=True)
     rendered_ids: list[list[int]] = []
     for it in items:
@@ -180,7 +193,8 @@ def main() -> None:
         digest = generation_digest(
             served_model_id, items, tpl_text,
             {**vars(args), "tag": tag, "offset": sample_idx_counter, "rendered_ids": rendered_ids},
-            [Path(__file__), Path(__file__).with_name("peft_merge_fast.py")],
+            [Path(__file__), Path(__file__).with_name("peft_merge_fast.py")]
+            + ([parser_plugin] if parser_plugin.is_file() else []),
         )
         if cache_hit(m_out, digest):
             with m_out.open(encoding="utf-8") as fh:
@@ -201,10 +215,10 @@ def main() -> None:
             "--gpu-memory-utilization", "0.90",
             "--enable-prefix-caching",
         ]
-        if Path("/opt/gpt_oss_reasoning_parser.py").is_file():
+        if parser_plugin.is_file():
             vllm_cmd.extend([
                 "--moe-backend", "triton",
-                "--reasoning-parser-plugin", "/opt/gpt_oss_reasoning_parser.py",
+                "--reasoning-parser-plugin", str(parser_plugin),
                 "--reasoning-parser", "openai_gptoss",
             ])
         print(f"\n[MODEL {tag}] Launching vLLM for {model_id} (served={served_model_id})...", flush=True)
@@ -213,7 +227,9 @@ def main() -> None:
         try:
             wait_for_health(base_url, proc, timeout_s=420)
             boot_sec = round(time.monotonic() - t_boot, 2)
-            ban_mode, ban_extra = detect_ban_mode(base_url, served_model_id, call_tid, stop_ids)
+            ban_mode, ban_extra = detect_ban_mode(
+                base_url, served_model_id, call_tid, stop_ids, require_logit_bias=args.submission_parity
+            )
 
             recs: list[dict[str, Any]] = []
             t_gen0 = time.monotonic()
@@ -258,25 +274,21 @@ def main() -> None:
                         "ok": True,
                     }
 
-                work = list(zip(items, rendered_ids))
+                work = list(zip(items, rendered_ids, strict=True))
                 with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
                     futs = [ex.submit(_gen_one, w) for w in work]
-                    done_s = 0
-                    for fut in as_completed(futs):
+                    for done_s, fut in enumerate(as_completed(futs), start=1):
                         recs.append(fut.result())
-                        done_s += 1
                         if done_s % 100 == 0 or done_s == len(work):
                             dt = time.monotonic() - t_gen0
                             ot = sum(r["output_tokens"] for r in recs)
                             print(f"  [{tag} seed={seed_val}] {done_s}/{len(work)} | {ot} out tok in {dt:.1f}s ({ot/max(dt,0.1):.1f} tok/s)", flush=True)
 
             recs.sort(key=lambda r: (r["sample_idx"], r["prompt_idx"]))
-            tmp_p = Path(f"/tmp/model_{tag}.jsonl")
-            with tmp_p.open("w", encoding="utf-8") as fh:
+            validate_rollouts(recs, jobs, model_id)
+            with m_out.open("w", encoding="utf-8") as fh:
                 for r in recs:
                     fh.write(json.dumps(r) + "\n")
-            validate_rollouts(recs, jobs, model_id)
-            m_out.write_bytes(tmp_p.read_bytes())
             publish_cache(m_out, digest)
 
             dt = time.monotonic() - t_gen0

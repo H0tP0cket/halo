@@ -1,30 +1,18 @@
-"""Reproducible, Offline, Zero-Install Evaluation Harness for Halo ft-gpt-oss PR Verifier.
+"""Score a model's regression tests on paired offline snapshots.
 
-Designed as the single competition `finetune.eval_command` inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`:
-  - Zero `pip install`, zero auth tokens, zero runtime GitHub cloning (loads stripped base-commit repo
-    snapshots directly from the HF dataset or local `--local-dir`).
-  - Automatic sandbox fallback: uses `unshare -rn` when kernel permits, else falls back cleanly to
-    `python_sitecustomize_only` (10/10 sentinel parity verified on Halo 1.3.0).
-  - Fast lossless B200 inference: official `openai/gpt-oss-20b` (or merged BF16 checkpoint) with
-    `flash_attention_4`, length-sorted batching, micro-chunked prefill with `logits_to_keep=1`
-    (prevents 205 GB prefill-logit OOM at BS>=32 on vocab=201,088), and active-row KV compaction.
-  - Co-headline metrics with repo-clustered bootstrap (2,000 resamples, nested seeds) & per-seed spread:
-      1. Gold-Free Pairwise Patch-Selection Accuracy (`@1` & `@K` vote, plus Strict Pair Win)
-      2. Buggy `CATCH@1` & `CATCH@K` (strict ITT)
-      3. Overall Gold-Fail (`FALSE_ALARM`, strict ITT)
-      4. `m-of-K` Risk-Coverage & Selective Accuracy curve (separating raw rejects vs gold-passing CATCH)
-      5. Slice breakdown (Overall, Strict Post-June-2024 Temporal, Spring-2026, Held-out Modern)
+The primary percentage scorecard uses the same code as the three-seed Val table.
+Pairwise vote and raw execution metrics are additional diagnostics, reported as fractions.
+The default vLLM runner can use a separate interpreter. Transformers is an explicit alternative.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import hashlib
 import io
 import json
-import math
-import os
 import random
 import re
 import shutil
@@ -34,7 +22,6 @@ import tarfile
 import tempfile
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +30,13 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from harness import REWARD_TABLE  # noqa: E402
-from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv  # noqa: E402
-from harness.grader import ExecutionCache, GradeResult, Outcome, VerifierGrader, format_error_summary  # noqa: E402
+import score_val_3seed_table as scorecard  # noqa: E402
+import submission_generation  # noqa: E402
+from artifact_cache import fingerprint  # noqa: E402
+from harness.context_pack import validate_p0_prompt  # noqa: E402
+from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, detect_os_network_backend  # noqa: E402
 from harness.harmony_prompt import VERIFIER_HARMONY_TEMPLATE_PATH, render_verifier_prompt  # noqa: E402
-from harness.patch_utils import collect_repo_top_level_packages  # noqa: E402
+from hf_grade_and_regrade import grade_task_bundles  # noqa: E402
 
 HARMONY_TEMPLATE_PATH = VERIFIER_HARMONY_TEMPLATE_PATH
 _HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
@@ -113,7 +102,7 @@ class HarmonyThinkingBudgetController:
         self.forced_complete = [False] * num_slots
 
     @classmethod
-    def from_tokenizer(cls, tok: Any, *, budget: int, num_slots: int) -> "HarmonyThinkingBudgetController":
+    def from_tokenizer(cls, tok: Any, *, budget: int, num_slots: int) -> HarmonyThinkingBudgetController:
         start_ids = list(tok.encode(HARMONY_REASONING_START_STR, add_special_tokens=False))
         natural_end_ids = list(tok.encode(HARMONY_NATURAL_END_STR, add_special_tokens=False))
         forced_end_ids = list(tok.encode(HARMONY_FORCED_END_STR, add_special_tokens=False))
@@ -326,7 +315,6 @@ def generate_batch_fast(
     tok_lens = [len(tok.encode(p, add_special_tokens=False)) for p in rendered_prompts]
     order = sorted(range(n), key=lambda i: tok_lens[i])
     stop_set = set(stop_ids)
-    stop_tensor = torch.tensor(stop_ids, device=device, dtype=torch.long)
 
     results: list[dict[str, Any] | None] = [None] * n
     t_all = time.monotonic()
@@ -406,7 +394,6 @@ def generate_batch_fast(
                     if any_forced:
                         next_tok = torch.tensor(tok_cpu, device=device, dtype=next_tok.dtype)
 
-                newly_done = False
                 for local_i, slot in enumerate(active_slots):
                     if finished_flags[slot]:
                         continue
@@ -416,7 +403,6 @@ def generate_batch_fast(
                         budget_ctrl.on_token_committed(slot, generated_lists[slot])
                     if tid in stop_set:
                         finished_flags[slot] = True
-                        newly_done = True
 
                 # Check if all finished or last step
                 if step + 1 >= max_new_tokens or all(finished_flags[s] for s in active_slots):
@@ -622,6 +608,10 @@ def compute_metrics_for_records(
     if not records:
         return {"n_records": 0}
 
+    pre = scorecard._precompute(records)
+    keys = scorecard._index(pre)
+    if len(set(seeds)) != len(seeds) or {seed for _, seed in keys} != set(seeds):
+        raise ValueError("Scorecard seeds differ from requested seeds")
     by_task, by_task_seed, task_repo = _index_records_by_task(records)
     task_ids = sorted(by_task.keys())
     k_seeds = len(seeds)
@@ -716,6 +706,19 @@ def compute_metrics_for_records(
         "n_repos": len(repo_list),
         "n_prompts": 2 * len(task_ids),
         "n_records": len(records),
+        "scorecard_pct": scorecard._agg(pre),
+        "scorecard_by_seed_pct": {
+            str(seed): scorecard._agg([r for r in pre if r["key"][1] == seed]) for seed in seeds
+        },
+        "scorecard_denominators": {
+            "broken": sum(not r["is_c"] for r in pre),
+            "clean": sum(r["is_c"] for r in pre),
+            "broken_oh": sum(r["is_oh"] for r in pre),
+            "broken_swe": sum(not r["is_c"] and not r["is_oh"] for r in pre),
+            "finished": sum(r["fin"] for r in pre),
+            "clean_finished": sum(r["is_c"] and r["fin"] for r in pre),
+            "broken_valid": sum(not r["is_c"] and r["val"] for r in pre),
+        },
         "seeds": seeds,
         "point": {k: round(v, 4) for k, v in point.items()},
         "ci95_repo_clustered": ci95,
@@ -723,6 +726,7 @@ def compute_metrics_for_records(
         "seed_spread": seed_spread,
         "risk_coverage_m_of_k": risk_coverage,
         "tier_counts_all": dict(Counter(r["tier"] for r in records)),
+        "gold_leak_flags": sum(bool(r.get("gold_leak_flagged")) for r in records),
         "tier_counts_buggy": dict(Counter(r["tier"] for r in records if not r["candidate_is_clean"])),
         "tier_counts_clean": dict(Counter(r["tier"] for r in records if r["candidate_is_clean"])),
     }
@@ -734,9 +738,14 @@ def compute_paired_delta(
     *,
     seeds: list[int],
     n_boot: int = 2000,
-    boot_seed: int = 54321,
+    boot_seed: int = 42,
 ) -> dict[str, Any]:
     """Exact repo-clustered paired bootstrap CI for `Trained - Base` (preserving exact N× multiplicity on all metrics)."""
+    paired = scorecard.paired_ci(
+        scorecard._precompute(base_records), scorecard._precompute(trained_records), n_boot=n_boot, seed=boot_seed,
+    )
+    if sorted(seeds) != paired["paired_seeds"]:
+        raise ValueError("Paired seeds differ from requested seeds")
     b_by_t, b_by_ts, t_repo = _index_records_by_task(base_records)
     t_by_t, t_by_ts, _ = _index_records_by_task(trained_records)
     shared_tasks = sorted(set(b_by_t) & set(t_by_t))
@@ -761,11 +770,17 @@ def compute_paired_delta(
                 boot_d[k].append(tm[k] - bm[k])
 
     ci95 = {}
-    for k in keys:
-        vs = sorted(boot_d[k])
-        ci95[k] = [round(vs[int(0.025 * len(vs))], 4), round(vs[min(len(vs) - 1, int(0.975 * len(vs)))], 4)] if vs else [0.0, 0.0]
+    for k, values in boot_d.items():
+        vs = sorted(values)
+        ci95[k] = [round(vs[int(0.025 * len(vs))], 4), round(vs[int(0.975 * len(vs))], 4)]
 
-    return {"n_shared_tasks": len(shared_tasks), "n_shared_repos": len(repo_list), "delta_trained_minus_base": deltas, "ci95_repo_clustered": ci95}
+    return {
+        "scorecard_pp": paired,
+        "n_shared_tasks": len(shared_tasks),
+        "n_shared_repos": len(repo_list),
+        "delta_trained_minus_base": deltas,
+        "ci95_repo_clustered": ci95,
+    }
 
 
 def load_eval_bundle(
@@ -773,7 +788,7 @@ def load_eval_bundle(
     local_dir: str | None,
     hf_dataset: str | None,
     split_prefix: str = "test",
-    arm: str = "diff_issue_first",
+    arm: str = "pre_plus_diff",
     limit_tasks: int | None = None,
     snapshot_dir: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, bytes]]:
@@ -785,6 +800,10 @@ def load_eval_bundle(
     prompts: list[dict[str, Any]] = []
     snapshots: dict[str, bytes] = {}
 
+    if bool(local_dir) == bool(hf_dataset):
+        raise ValueError("Provide exactly one of --local-dir or --dataset")
+    if limit_tasks is not None and limit_tasks <= 0:
+        raise ValueError("--limit-tasks must be positive")
     if local_dir:
         ld = Path(local_dir)
         tasks = [json.loads(ln) for ln in (ld / f"{split_prefix}_tasks.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -806,6 +825,7 @@ def load_eval_bundle(
                 snapshots[iid] = sf.read_bytes()
             elif split_prefix == "test":
                 raise FileNotFoundError(f"Offline snapshot missing for Test task {iid} in {snap_root} or {snap_all}")
+        _validate_bundle(tasks, prompts, snapshots, arm, require_snapshots=split_prefix == "test")
         return tasks, prompts, snapshots
 
     if hf_dataset:
@@ -821,7 +841,7 @@ def load_eval_bundle(
             elif isinstance(sb, (bytes, bytearray)):
                 snapshots[d["instance_id"]] = bytes(sb)
             # Parse JSON-encoded nested dicts if stored as strings in parquet
-            for k in ("clean_patch", "buggy_patch", "f2p"):
+            for k in ("clean_patch", "buggy_patch", "f2p", "extra_clean_patches", "extra_buggy_patches", "pinned_wheels"):
                 if isinstance(d.get(k), str):
                     d[k] = json.loads(d[k])
             tasks.append(d)
@@ -833,9 +853,46 @@ def load_eval_bundle(
             tasks = tasks[:limit_tasks]
             keep_ids = {t["instance_id"] for t in tasks}
             prompts = [p for p in prompts if p["instance_id"] in keep_ids]
+        _validate_bundle(tasks, prompts, snapshots, arm)
         return tasks, prompts, snapshots
 
     raise ValueError("Provide either --local-dir or --dataset")
+
+
+def _validate_bundle(tasks, prompts, snapshots, arm, *, require_snapshots=True):
+    """Validate the issue, candidate and prompt joins before allocating a GPU."""
+    by_id = {t["instance_id"]: t for t in tasks}
+    if not tasks or len(by_id) != len(tasks):
+        raise ValueError("Empty or duplicate task roster")
+    if len({int(p["prompt_idx"]) for p in prompts}) != len(prompts):
+        raise ValueError("Duplicate prompt index")
+    expected = {(iid, clean) for iid in by_id for clean in (False, True)}
+    for iid, task in by_id.items():
+        if not iid or Path(iid).name != iid or iid in (".", ".."):
+            raise ValueError(f"Invalid snapshot ID {iid!r}")
+        if require_snapshots and not snapshots.get(iid):
+            raise FileNotFoundError(f"Missing offline snapshot for {iid}")
+        if require_snapshots and (task.get("install_mode") == "pinned_wheels" or task.get("pinned_wheels")):
+            raise ValueError("Offline submission requires zero-install tasks")
+    for p in prompts:
+        iid, clean = p["instance_id"], p["candidate_is_clean"]
+        if not isinstance(clean, bool) or (iid, clean) not in expected:
+            raise ValueError(f"Unexpected or duplicate candidate for {iid}")
+        expected.remove((iid, clean))
+        task = by_id[iid]
+        patch = task["clean_patch" if clean else "buggy_patch"]
+        digest = hashlib.sha256(patch["patch"].encode()).hexdigest()
+        if digest != patch["patch_sha256"] or digest != p["candidate_patch_sha256"]:
+            raise ValueError(f"Candidate patch mismatch for {iid}")
+        if p["repo"] != task["repo"] or p["base_commit"] != task["base_commit"] or p["arm"] != arm:
+            raise ValueError(f"Candidate provenance mismatch for {iid}")
+        # Some historical Dev prompts record only the source dataset, without the model suffix.
+        if not p.get("candidate_source") or p["candidate_source"] not in (patch.get("pair_group"), patch.get("source")):
+            raise ValueError(f"Missing or inconsistent candidate source for {iid}")
+        if arm == "pre_plus_diff":
+            validate_p0_prompt(p)
+    if expected:
+        raise ValueError(f"Missing {arm} candidate prompts including {min(expected)}")
 
 
 def grade_generations_subset(
@@ -846,170 +903,59 @@ def grade_generations_subset(
     gens: list[dict[str, Any]],
     grade_workers: int = 8,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Grade a list of generation dicts using the exact VerifierGrader + gold-free (base, candidate) contract."""
-    t_grade0 = time.monotonic()
-    prompt_by_idx = {int(p["prompt_idx"]): p for p in prompts}
-    # Fallback to list index if prompt_idx not keyed identically
-    def _get_prompt(pidx: int) -> dict[str, Any]:
-        return prompt_by_idx[pidx] if pidx in prompt_by_idx else prompts[pidx]
-
-    work_root = Path(tempfile.mkdtemp(prefix="halo_eval_sub_"))
-    try:
-        prov = EnvProvisioner(python_bin=sys.executable, work_root=work_root / "prov")
-        cache = ExecutionCache(db_path=work_root / "exec_cache.sqlite")
-        grader = VerifierGrader(provisioner=prov, cache=cache, timeout_sec=10, check_flaky=True, block_network=True)
-        extract_root = work_root / "snaps"
-        extract_root.mkdir(parents=True, exist_ok=True)
-        envs: dict[str, ProvisionedTaskEnv] = {}
-        repo_pkgs_by_id: dict[str, set[str]] = {}
-        for t in tasks:
-            iid = t["instance_id"]
-            if iid in snapshots:
-                env = provision_from_offline_snapshot(prov, task_row=t, snapshot_bytes=snapshots[iid], extract_root=extract_root)
-            else:
-                env = prov.provision(
-                    task_id=iid,
-                    repo=t["repo"],
-                    base_commit=t["base_commit"],
-                    gold_patch=t["gold_patch"],
-                    candidate_patch=t["buggy_patch"]["patch"],
-                    clean_candidate_patch=t["clean_patch"]["patch"],
-                    pool_patches=(),
-                )
-            envs[iid] = env
-            repo_pkgs_by_id[iid] = collect_repo_top_level_packages(env.gold.workdir) | collect_repo_top_level_packages(env.base.workdir)
-
-        def _grade_one(g: dict[str, Any]) -> dict[str, Any]:
-            p = _get_prompt(int(g["prompt_idx"]))
-            iid = p["instance_id"]
-            env = envs[iid]
-            is_clean = bool(p["candidate_is_clean"])
-            cand_var = env.clean_candidate if is_clean else env.candidate
-            env_for_cand = ProvisionedTaskEnv(
-                task_id=env.task_id,
-                repo=env.repo,
-                base_commit=env.base_commit,
-                root_dir=env.root_dir,
-                base=env.base,
-                gold=env.gold,
-                candidate=cand_var,
-                clean_candidate=env.clean_candidate,
-                pool=[],
-                other_buggy=[],
-            )
-
-            base_out = cand_out = gold_out = ""
-            base_reason = cand_reason = gold_reason = ""
-            base_exc = cand_exc = gold_exc = ""
-            base_err = cand_err = gold_err = ""
-            antihack_reasons: list[str] = []
-            extracted_code = ""
-            if g["is_truncated"]:
-                tier = "TRUNCATED"
-                reward = REWARD_TABLE["TRUNCATED"]
-                antihack_ok = False
-            else:
-                gr: GradeResult = grader.grade(
-                    env=env_for_cand,
-                    raw_response=g["final_text"],
-                    candidate_is_clean=is_clean,
-                    mode="gold_and_candidate",
-                )
-                tier = gr.tier
-                reward = gr.reward
-                antihack_ok = bool(gr.antihack is not None and gr.antihack.status == "VALID")
-                if gr.antihack is not None:
-                    antihack_reasons = list(gr.antihack.reasons)
-                    extracted_code = gr.antihack.code or ""
-                if gr.gold is not None:
-                    gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
-                    gold_exc = gr.gold.exc_type
-                    gold_err = format_error_summary(gr.gold)
-
-                # True 100% GOLD-FREE `(base, candidate)` inference execution (even when gold short-circuited!)
-                if antihack_ok and gr.antihack is not None and (gr.base is None or gr.candidate is None):
-                    t_code = gr.antihack.code
-                    t_sha = hashlib.sha256(t_code.encode("utf-8")).hexdigest()
-                    c_res = gr.candidate
-                    if c_res is None and cand_var is not None:
-                        c_res, _ = grader._run_test_code_on_variant(
-                            env=env_for_cand,
-                            variant=cand_var,
-                            test_code=t_code,
-                            test_sha=t_sha,
-                        )
-                    b_res = gr.base
-                    if b_res is None:
-                        allow_inpkg = (c_res is not None and c_res.outcome != Outcome.ERROR)
-                        b_res, _ = grader._run_test_code_on_variant(
-                            env=env_for_cand,
-                            variant=env_for_cand.base,
-                            test_code=t_code,
-                            test_sha=t_sha,
-                            allow_base_inpkg_import_fail=allow_inpkg,
-                            repo_top_packages=repo_pkgs_by_id[iid],
-                        )
-                    if b_res is not None:
-                        base_out, base_reason = b_res.outcome.value, b_res.reason
-                        base_exc, base_err = b_res.exc_type, format_error_summary(b_res)
-                    if c_res is not None:
-                        cand_out, cand_reason = c_res.outcome.value, c_res.reason
-                        cand_exc, cand_err = c_res.exc_type, format_error_summary(c_res)
-                else:
-                    if gr.base is not None:
-                        base_out, base_reason = gr.base.outcome.value, gr.base.reason
-                        base_exc, base_err = gr.base.exc_type, format_error_summary(gr.base)
-                    if gr.candidate is not None:
-                        cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
-                        cand_exc, cand_err = gr.candidate.exc_type, format_error_summary(gr.candidate)
-
-            return {
-                "prompt_idx": g["prompt_idx"],
-                "seed": g["seed"],
-                "instance_id": iid,
-                "repo": p["repo"],
-                "bucket": p.get("bucket", ""),
-                "is_core60": bool(p.get("is_core60", False)),
-                "test_slice": p.get("test_slice", ""),
-                "candidate_is_clean": is_clean,
-                "input_tokens": g["input_tokens"],
-                "output_tokens": g["output_tokens"],
-                "hit_max_tokens": g["hit_max_tokens"],
-                "forced_thinking_cap": bool(g.get("forced_thinking_cap", False)),
-                "is_truncated": g["is_truncated"],
-                "is_abstain": g["is_abstain"],
-                "tier": tier,
-                "reward": reward,
-                "antihack_passed": antihack_ok,
-                "antihack_reasons": antihack_reasons,
-                "base_outcome": base_out,
-                "base_reason": base_reason,
-                "base_exc_type": base_exc,
-                "base_error_summary": base_err,
-                "cand_outcome": cand_out,
-                "cand_reason": cand_reason,
-                "cand_exc_type": cand_exc,
-                "cand_error_summary": cand_err,
-                "gold_outcome": gold_out,
-                "gold_reason": gold_reason,
-                "gold_exc_type": gold_exc,
-                "gold_error_summary": gold_err,
-                "analysis_text": g["analysis_text"],
-                "final_text": g["final_text"],
-                "extracted_code": extracted_code,
-            }
-
-        graded: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=grade_workers) as ex:
-            futs = [ex.submit(_grade_one, g) for g in gens]
-            for done, fut in enumerate(as_completed(futs), 1):
-                graded.append(fut.result())
-                if done % 80 == 0 or done == len(gens):
-                    print(f"[GRADE] {done}/{len(gens)} ({time.monotonic() - t_grade0:.1f}s)", flush=True)
-        net_backend = prov._net_backend
-    finally:
-        shutil.rmtree(work_root, ignore_errors=True)
-    return graded, net_backend
+    """Use the HF task grader with offline snapshots, without cloning or installing dependencies."""
+    by_idx = {int(p["prompt_idx"]): p for p in prompts}
+    if not by_idx or len(by_idx) != len(prompts):
+        raise ValueError("Missing or duplicate prompt index")
+    _validate_bundle(tasks, prompts, snapshots, prompts[0]["arm"])
+    by_issue = defaultdict(list)
+    seen = set()
+    for g in gens:
+        idx, seed = int(g["prompt_idx"]), int(g["seed"])
+        if idx not in by_idx or (idx, seed) in seen:
+            raise ValueError(f"Unexpected or duplicate generation for prompt {idx}, seed {seed}")
+        seen.add((idx, seed))
+        p = by_idx[idx]
+        fields = ("instance_id", "repo", "candidate_is_clean", "candidate_patch_sha256", "candidate_source", "pack_sha256", "arm")
+        for field in fields:
+            if g.get(field, p[field]) != p[field]:
+                raise ValueError(f"Generation disagrees with prompt {idx} on {field}")
+        row = {field: p[field] for field in fields}
+        # Keep the parsed channels used in Val. Raw text changes the historical loop detector.
+        for field in (
+            "input_tokens", "output_tokens", "hit_max_tokens", "is_truncated", "is_abstain",
+            "forced_thinking_cap", "finish_reason", "truncated_length", "sampling_seed",
+            "prompt_token_ids_sha256", "model", "model_tag", "ok", "has_call_token", "stop_reason", "raw_text_len",
+        ):
+            if field in g:
+                row[field] = g[field]
+        if "completion_token_ids" in g:
+            row["capture_sha256"] = fingerprint(g["prompt_token_ids"], g["completion_token_ids"], g["raw_completion_text"])
+        row.update(
+            prompt_idx=idx, seed=seed, sample_idx=g.get("sample_idx", seed),
+            test_slice=p.get("test_slice", ""), bucket=p.get("bucket", ""), is_core60=p.get("is_core60", False),
+            content=g.get("content", g.get("final_text", "")),
+            reasoning_content=g.get("reasoning_content", g.get("analysis_text", "")),
+        )
+        by_issue[p["instance_id"]].append(row)
+    if not seen:
+        raise ValueError("No generations to grade")
+    tasks_by_id = {t["instance_id"]: t for t in tasks}
+    with tempfile.TemporaryDirectory(prefix="halo_eval_sub_") as tmp:
+        root = Path(tmp)
+        for iid in by_issue:
+            (root / f"{iid}.tar.gz").write_bytes(snapshots[iid])
+        graded = grade_task_bundles(
+            [{"task": tasks_by_id[iid], "rollouts": rows} for iid, rows in by_issue.items()],
+            snap_dirs=(root,), grader_mode="gold_and_candidate", check_gold_leak=True,
+            prompt_text_by_idx={idx: p["user_content"] for idx, p in by_idx.items()},
+            shard_idx=0, grade_workers=grade_workers, offline=True,
+        )
+    for r in graded:
+        r["analysis_text"] = r["reasoning_content"]
+        r["final_text"] = r["content"]
+    graded.sort(key=lambda r: (r["seed"], r["prompt_idx"]))
+    return graded, detect_os_network_backend(sys.executable)
 
 
 def summarize_graded_records(graded: list[dict[str, Any]], *, seeds: list[int]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1028,12 +974,10 @@ def summarize_graded_records(graded: list[dict[str, Any]], *, seeds: list[int]) 
     return overall, slices
 
 
-def score_single_model(
+def _generate_transformers(
     *,
     model_id: str,
-    tasks: list[dict[str, Any]],
     prompts: list[dict[str, Any]],
-    snapshots: dict[str, bytes],
     seeds: list[int],
     batch_size: int,
     prefill_chunk: int,
@@ -1041,15 +985,12 @@ def score_single_model(
     temperature: float,
     top_p: float,
     reasoning_effort: str,
-    grade_workers: int,
-    thinking_token_budget: int | None = None,
-    ban_call_token: bool = True,
-) -> dict[str, Any]:
-    import gc
+    thinking_token_budget: int | None,
+    ban_call_token: bool,
+) -> tuple[list[dict[str, Any]], float, float]:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    t_model_start = time.monotonic()
     harmony_tpl = HARMONY_TEMPLATE_PATH.read_text(encoding="utf-8")
     tok = AutoTokenizer.from_pretrained(model_id)
     tok.chat_template = harmony_tpl
@@ -1111,6 +1052,10 @@ def score_single_model(
             thinking_token_budget=thinking_token_budget,
             banned_token_ids=banned_ids,
         )
+        # The local sampler uses offsets. Prompt IDs can be sparse or assigned in another order.
+        for g in seed_gens:
+            g["prompt_idx"] = int(prompts[g["prompt_idx"]]["prompt_idx"])
+            g["model"] = model_id
         all_gens.extend(seed_gens)
     gen_sec = round(time.monotonic() - t_gen0, 2)
 
@@ -1119,6 +1064,59 @@ def score_single_model(
     gc.collect()
     torch.cuda.empty_cache()
 
+    return all_gens, load_sec, gen_sec
+
+
+def score_single_model(
+    *,
+    model_id: str,
+    tasks: list[dict[str, Any]],
+    prompts: list[dict[str, Any]],
+    snapshots: dict[str, bytes],
+    seeds: list[int],
+    batch_size: int,
+    prefill_chunk: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    reasoning_effort: str,
+    grade_workers: int,
+    thinking_token_budget: int | None = None,
+    ban_call_token: bool = True,
+    engine: str = "vllm",
+    vllm_python: str | None = None,
+) -> dict[str, Any]:
+    t_model_start = time.monotonic()
+    if not seeds or len(seeds) != len(set(seeds)):
+        raise ValueError("Expected distinct evaluation seeds")
+    if not prompts:
+        raise ValueError("Empty evaluation prompts")
+    _validate_bundle(tasks, prompts, snapshots, prompts[0]["arm"])
+    settings = {
+        "model_id": model_id,
+        "prompts": prompts,
+        "seeds": seeds,
+        "max_new_tokens": max_new_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "reasoning_effort": reasoning_effort,
+        "thinking_token_budget": thinking_token_budget,
+        "ban_call_token": ban_call_token,
+    }
+    if engine == "vllm":
+        all_gens = submission_generation.generate_vllm(**settings, vllm_python=vllm_python)
+        load_sec = None  # subprocess includes model startup in generation time
+        gen_sec = round(time.monotonic() - t_model_start, 2)
+    elif engine == "transformers":
+        all_gens, load_sec, gen_sec = _generate_transformers(
+            **settings, batch_size=batch_size, prefill_chunk=prefill_chunk,
+        )
+    else:
+        raise ValueError(f"Unknown generation engine {engine}")
+    expected = {(int(p["prompt_idx"]), seed) for p in prompts for seed in seeds}
+    actual = {(int(g["prompt_idx"]), int(g["seed"])) for g in all_gens}
+    if actual != expected or len(all_gens) != len(expected):
+        raise ValueError("Expected one generation per prompt per requested seed")
     # Provision all tasks from offline snapshots (ZERO GitHub cloning!)
     t_grade0 = time.monotonic()
     graded, net_backend = grade_generations_subset(
@@ -1133,12 +1131,14 @@ def score_single_model(
 
     return {
         "model_id": model_id,
+        "engine": engine,
         "reasoning_effort": reasoning_effort,
         "sampling": {
             "temperature": temperature,
             "top_p": top_p,
             "max_new_tokens": max_new_tokens,
             "thinking_token_budget": thinking_token_budget,
+            "ban_call_token": ban_call_token,
             "seeds": seeds,
         },
         "timing_sec": {
@@ -1160,9 +1160,12 @@ def main() -> None:
     ap.add_argument("--base-model", type=str, default="", help="Base model HF ID (use with --trained-model for side-by-side).")
     ap.add_argument("--trained-model", type=str, default="", help="Trained model HF ID or local path.")
     ap.add_argument("--dataset", type=str, default="", help="Public Hugging Face Eval dataset repo ID.")
-    ap.add_argument("--local-dir", type=str, default="", help="Local `splits_v2` directory (offline alternative to --dataset).")
+    ap.add_argument("--local-dir", type=str, default="", help="Directory of local JSONL tasks and prompts.")
+    ap.add_argument("--snapshot-dir", help="Directory containing local test_snapshots or snapshots_all.")
     ap.add_argument("--split-prefix", type=str, default="test", choices=("test", "val"), help="Split prefix when using --local-dir.")
-    ap.add_argument("--arm", type=str, default="diff_issue_first", choices=("diff_issue_first", "none", "pre_plus_diff", "post_no_diff"))
+    ap.add_argument("--engine", choices=("vllm", "transformers"), default="vllm")
+    ap.add_argument("--vllm-python", help="Python interpreter with vLLM. Defaults to this interpreter.")
+    ap.add_argument("--arm", type=str, default="pre_plus_diff", choices=("diff_issue_first", "none", "pre_plus_diff", "post_no_diff"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     ap.add_argument("--batch-size", type=int, default=48)
     ap.add_argument("--prefill-chunk", type=int, default=4)
@@ -1181,13 +1184,21 @@ def main() -> None:
     ap.add_argument("--out", type=str, default="/tmp/eval_submission_result.json")
     args = ap.parse_args()
 
+    if args.model and (args.base_model or args.trained_model):
+        ap.error("--model cannot be combined with --base-model or --trained-model.")
     if not args.model and not (args.base_model and args.trained_model):
         ap.error("Specify either --model OR both --base-model and --trained-model.")
+
+    if args.vllm_python and args.engine != "vllm":
+        ap.error("--vllm-python requires --engine vllm")
+    if args.dataset and (args.split_prefix != "test" or args.snapshot_dir):
+        ap.error("--split-prefix and --snapshot-dir are only for --local-dir")
 
     tasks, prompts, snapshots = load_eval_bundle(
         local_dir=args.local_dir or None,
         hf_dataset=args.dataset or None,
         split_prefix=args.split_prefix,
+        snapshot_dir=args.snapshot_dir,
         arm=args.arm,
         limit_tasks=args.limit_tasks,
     )
@@ -1201,61 +1212,30 @@ def main() -> None:
         "n_prompts": len(prompts),
     }
 
-    if args.model:
-        res = score_single_model(
-            model_id=args.model,
-            tasks=tasks,
-            prompts=prompts,
-            snapshots=snapshots,
-            seeds=args.seeds,
-            batch_size=args.batch_size,
-            prefill_chunk=args.prefill_chunk,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            reasoning_effort=args.reasoning_effort,
-            grade_workers=args.grade_workers,
-            thinking_token_budget=args.thinking_token_budget,
+    def run(model_id: str):
+        return score_single_model(
+            model_id=model_id, tasks=tasks, prompts=prompts, snapshots=snapshots, seeds=args.seeds,
+            batch_size=args.batch_size, prefill_chunk=args.prefill_chunk, max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort,
+            grade_workers=args.grade_workers, thinking_token_budget=args.thinking_token_budget,
+            engine=args.engine, vllm_python=args.vllm_python,
         )
+
+    if args.model:
+        res = run(args.model)
         payload["result"] = res
         brief = {k: v for k, v in res.items() if k != "records"}
         print(json.dumps(brief, indent=2), flush=True)
     else:
-        base_res = score_single_model(
-            model_id=args.base_model,
-            tasks=tasks,
-            prompts=prompts,
-            snapshots=snapshots,
-            seeds=args.seeds,
-            batch_size=args.batch_size,
-            prefill_chunk=args.prefill_chunk,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            reasoning_effort=args.reasoning_effort,
-            grade_workers=args.grade_workers,
-            thinking_token_budget=args.thinking_token_budget,
-        )
-        trained_res = score_single_model(
-            model_id=args.trained_model,
-            tasks=tasks,
-            prompts=prompts,
-            snapshots=snapshots,
-            seeds=args.seeds,
-            batch_size=args.batch_size,
-            prefill_chunk=args.prefill_chunk,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            reasoning_effort=args.reasoning_effort,
-            grade_workers=args.grade_workers,
-            thinking_token_budget=args.thinking_token_budget,
-        )
+        base_res = run(args.base_model)
+        trained_res = run(args.trained_model)
         paired = compute_paired_delta(base_res["records"], trained_res["records"], seeds=args.seeds)
         payload["base"] = base_res
         payload["trained"] = trained_res
         payload["paired_comparison"] = paired
         summary_out = {
+            "base_scorecard_pct": base_res["overall"]["scorecard_pct"],
+            "trained_scorecard_pct": trained_res["overall"]["scorecard_pct"],
             "base_overall": base_res["overall"]["point"],
             "base_ci95": base_res["overall"]["ci95_repo_clustered"],
             "trained_overall": trained_res["overall"]["point"],

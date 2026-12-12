@@ -67,17 +67,6 @@ def _build_halo_excludes_file(path: Path) -> Path:
 def _worker_grade(args: argparse.Namespace) -> None:
     job_dir = Path(args.job_dir)
     sys.path.insert(0, str(job_dir / "code"))
-    from harness import REWARD_TABLE
-    from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, ProvisionedVariant
-    from harness.grader import ExecutionCache, Outcome, VerifierGrader, format_error_summary
-    from harness.patch_utils import collect_repo_top_level_packages
-    from harness.preflight import (
-        check_memorized_gold_leak,
-        check_test_patch_memorization,
-        find_gold_only_identifiers,
-    )
-    from harness.task_records import held_patches
-
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     shard_spec = json.loads((job_dir / f"in_shard_{args.shard_idx}.json").read_text(encoding="utf-8"))
     task_groups: list[dict[str, Any]] = shard_spec["task_groups"]
@@ -93,10 +82,6 @@ def _worker_grade(args: argparse.Namespace) -> None:
         print(f"[HF GRADE SHARD {args.shard_idx}] Verified cache hit ({len(expected)} rows).", flush=True)
         return
 
-    t0 = time.monotonic()
-    uv_bin = shutil.which("uv") or ""
-    halo_excludes_p = _build_halo_excludes_file(Path(f"/tmp/halo_excludes_grd_{args.shard_idx}.txt"))
-
     prompt_text_by_idx: dict[int, str] = {}
     if prompts_p is not None:
         for pr in _load_jsonl(prompts_p):
@@ -104,11 +89,60 @@ def _worker_grade(args: argparse.Namespace) -> None:
                 raise ValueError(f"Duplicate prompt index {pr['prompt_idx']} in {prompts_p}")
             prompt_text_by_idx[int(pr["prompt_idx"])] = str(pr.get("user_content") or "")
 
+    graded = grade_task_bundles(
+        task_groups,
+        snap_dirs=snap_dirs,
+        grader_mode=args.grader_mode,
+        check_gold_leak=args.check_gold_leak,
+        prompt_text_by_idx=prompt_text_by_idx,
+        shard_idx=args.shard_idx,
+        grade_workers=3,
+        offline=False,
+    )
+    _write_jsonl(out_shard, graded)
+    publish_cache(out_shard, digest)
+
+
+def grade_task_bundles(
+    task_groups: list[dict[str, Any]],
+    *,
+    snap_dirs: tuple[Path, ...],
+    grader_mode: str,
+    check_gold_leak: bool,
+    prompt_text_by_idx: dict[int, str],
+    shard_idx: int,
+    grade_workers: int,
+    offline: bool,
+) -> list[dict[str, Any]]:
+    """Share the exact grading path between HF Jobs and the offline submission command."""
+    from harness import REWARD_TABLE
+    from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, ProvisionedVariant
+    from harness.grader import ExecutionCache, Outcome, VerifierGrader, format_error_summary
+    from harness.patch_utils import collect_repo_top_level_packages
+    from harness.preflight import (
+        check_memorized_gold_leak,
+        check_test_patch_memorization,
+        find_gold_only_identifiers,
+    )
+    from harness.task_records import held_patches
+
+    expected = [r for b in task_groups for r in b["rollouts"]]
+    if offline:
+        for bundle in task_groups:
+            task = bundle["task"]
+            if task.get("install_mode") == "pinned_wheels" or task.get("pinned_wheels"):
+                raise ValueError("Offline grading requires zero-install tasks")
+            if not any((d / (task["instance_id"] + ".tar.gz")).is_file() for d in snap_dirs):
+                raise FileNotFoundError(f"Missing offline snapshot for {task['instance_id']}")
+    t0 = time.monotonic()
+    uv_bin = shutil.which("uv") or ""
+    halo_excludes_p = None if offline else _build_halo_excludes_file(Path(f"/tmp/halo_excludes_grd_{shard_idx}.txt"))
+
     def grade_one_task(bundle: dict[str, Any]) -> list[dict[str, Any]]:
         task = bundle["task"]
         rollouts = bundle["rollouts"]
         iid = task["instance_id"]
-        tmp = Path(tempfile.mkdtemp(prefix=f"hfgrd_{args.shard_idx}_"))
+        tmp = Path(tempfile.mkdtemp(prefix=f"hfgrd_{shard_idx}_"))
         wheel_dir = tmp / "_wheels"
         uv_cache_dir = tmp / "_uv_cache"
         wheel_dir.mkdir(parents=True, exist_ok=True)
@@ -119,6 +153,8 @@ def _worker_grade(args: argparse.Namespace) -> None:
             if task.get("install_mode") == "pinned_wheels" and task.get("pinned_wheels"):
                 if not uv_bin:
                     raise RuntimeError("uv binary missing for pinned_wheels task")
+                if halo_excludes_p is None:
+                    raise ValueError("Dependency installation disabled for offline grading")
                 ins = subprocess.run(
                     [
                         uv_bin, "pip", "install", "--excludes", str(halo_excludes_p),
@@ -159,6 +195,8 @@ def _worker_grade(args: argparse.Namespace) -> None:
                     pool_patches=(),
                 )
             else:
+                if offline:
+                    raise FileNotFoundError(f"Missing offline snapshot for {iid}")
                 env = prov.provision(
                     task_id=iid,
                     repo=task["repo"],
@@ -243,8 +281,8 @@ def _worker_grade(args: argparse.Namespace) -> None:
                     gr = grader.grade(
                         env=env_c,
                         raw_response=str(r.get("content") or ""),
-                        candidate_is_clean=None if args.grader_mode == "base_plus_gold" else is_clean,
-                        mode=args.grader_mode,
+                        candidate_is_clean=None if grader_mode == "base_plus_gold" else is_clean,
+                        mode=grader_mode,
                     )
                     tier = gr.tier
                     reward = gr.reward
@@ -260,7 +298,7 @@ def _worker_grade(args: argparse.Namespace) -> None:
                     if antihack_ok and extracted_code and (gr.base is None or (gr.candidate is None and cand_var is not None)):
                         t_sha = hashlib.sha256(extracted_code.encode("utf-8")).hexdigest()
                         c_res = gr.candidate
-                        if c_res is None and cand_var is not None and args.grader_mode != "base_plus_gold":
+                        if c_res is None and cand_var is not None and grader_mode != "base_plus_gold":
                             c_res, _ = grader._run_test_code_on_variant(
                                 env=env_c, variant=cand_var, test_code=extracted_code, test_sha=t_sha
                             )
@@ -289,7 +327,7 @@ def _worker_grade(args: argparse.Namespace) -> None:
                             cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
                             cand_exc, cand_err = gr.candidate.exc_type, format_error_summary(gr.candidate)
 
-                    if args.check_gold_leak and tier in ("CATCH", "REPRO") and extracted_code:
+                    if check_gold_leak and tier in ("CATCH", "REPRO") and extracted_code:
                         ptxt = prompt_text_by_idx.get(pidx, "")
                         if pidx not in gold_only_cache:
                             gold_only_cache[pidx] = find_gold_only_identifiers(
@@ -300,7 +338,7 @@ def _worker_grade(args: argparse.Namespace) -> None:
 
                 out_rows.append({
                     **r,
-                    "grader_mode": args.grader_mode,
+                    "grader_mode": grader_mode,
                     "extracted_code": extracted_code,
                     "tier": tier,
                     "reward": reward,
@@ -328,7 +366,7 @@ def _worker_grade(args: argparse.Namespace) -> None:
             for r in rollouts[len(out_rows):]:
                 out_rows.append({
                     **r,
-                    "grader_mode": args.grader_mode,
+                    "grader_mode": grader_mode,
                     "extracted_code": "",
                     "tier": "ENV_BROKEN",
                     "reward": None,
@@ -351,20 +389,19 @@ def _worker_grade(args: argparse.Namespace) -> None:
             shutil.rmtree(tmp, ignore_errors=True)
 
     graded: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    with ThreadPoolExecutor(max_workers=grade_workers) as ex:
         futs = [ex.submit(grade_one_task, b) for b in task_groups]
         for done, fut in enumerate(as_completed(futs), 1):
             graded.extend(fut.result())
             if done % 5 == 0 or done == len(task_groups):
                 tc = Counter(x["tier"] for x in graded)
                 print(
-                    f"[HF GRADE SHARD {args.shard_idx}] tasks {done}/{len(task_groups)} | rows={len(graded)} | "
+                    f"[HF GRADE SHARD {shard_idx}] tasks {done}/{len(task_groups)} | rows={len(graded)} | "
                     f"CATCH={tc['CATCH']} REPRO={tc['REPRO']} FA={tc['FALSE_ALARM']} ERR={tc['ENV_BROKEN']} | {time.monotonic()-t0:.0f}s",
                     flush=True,
                 )
     validate_grades(graded, expected)
-    _write_jsonl(out_shard, graded)
-    publish_cache(out_shard, digest)
+    return graded
 
 
 def _worker_regrade(args: argparse.Namespace) -> None:

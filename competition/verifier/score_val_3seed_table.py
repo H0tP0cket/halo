@@ -259,7 +259,10 @@ def paired_ci(
 
     repos = sorted(by_repo)
     rng = random.Random(seed)
-    metrics = ("brk_catch", "oh_catch", "cln_win", "cln_fa", "finish", "val_given_fin", "cat_given_val", "all_exact")
+    metrics = (
+        "brk_catch", "oh_catch", "swe_catch", "cln_win", "cln_fa", "fa_given_fin",
+        "finish", "val_given_fin", "cat_given_val", "loop", "all_exact",
+    )
     boot_diffs: dict[str, list[float]] = {m: [] for m in metrics}
     for _ in range(n_boot):
         samp = rng.choices(repos, k=len(repos))
@@ -285,7 +288,11 @@ def paired_ci(
     }
     for m in metrics:
         s = sorted(boot_diffs[m])
-        out["diffs_b_minus_a"][m] = [round(mb_all[m] - ma_all[m], 2), round(s[int(0.025 * n_boot)], 2), round(s[int(0.975 * n_boot)], 2)]
+        out["diffs_b_minus_a"][m] = [
+            round(mb_all[m] - ma_all[m], 2),
+            round(s[int(0.025 * n_boot)], 2) if s else None,
+            round(s[int(0.975 * n_boot)], 2) if s else None,
+        ]
     return out
 
 

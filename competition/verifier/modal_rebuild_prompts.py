@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import sys
-import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -24,16 +22,14 @@ _VERIFIER_DIR = Path(__file__).resolve().parent if modal.is_local() else Path("/
 if str(_VERIFIER_DIR) not in sys.path:
     sys.path.insert(0, str(_VERIFIER_DIR))
 
-from harness.base_tree import apply_patch, extract_base_tree, fetch_base_tree  # noqa: E402
 from harness.context_pack import (  # noqa: E402
     SYSTEM_PROMPT_TEST_VERIFIER,
     SYSTEM_PROMPT_UNVERIFIED_PATCH,
     ReferenceTokenizer,
-    TaskInput,
-    build_context_pack,
 )
 from harness.hidden_tests import VERDICT_FAIL, VERDICT_PASS  # noqa: E402
-from harness.task_records import held_patches, with_verified_extras  # noqa: E402
+from harness.paired_prompts import HIDDEN_ARM, pack_task  # noqa: E402
+from harness.task_records import with_verified_extras  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +37,6 @@ HALO_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
 VOL_NAME = "halo-verifier-vol"
 VOL_ROOT = Path("/vol")
 SNAPSHOT_DIRS = (VOL_ROOT / "splits_v2" / "test_snapshots", VOL_ROOT / "splits_v2" / "snapshots_all")
-HIDDEN_ARM = "none"
 SHOWN_ARMS = ("pre_plus_diff", "diff_issue_first")
 WORDINGS = {"current": SYSTEM_PROMPT_TEST_VERIFIER, "unverified_patch": SYSTEM_PROMPT_UNVERIFIED_PATCH}
 EXPECTED_VERDICT = {"buggy": VERDICT_FAIL, "clean": VERDICT_PASS}
@@ -61,67 +56,6 @@ def prompt_file_name(split: str, arm: str) -> str:
     return f"{split}_prompts_{'diff' if arm == 'diff_issue_first' else arm}.jsonl"
 
 
-def pack_task(
-    task: dict[str, Any], *, shown_arm: str, system_prompt: str, tokenizer: ReferenceTokenizer, with_extras: bool
-) -> dict[str, Any]:
-    """Build the task's prompt rows in the shown layout and with the patch hidden.
-
-    Primary patches get both; with `with_extras` each extra patch adds one shown-layout row.
-    """
-    iid = task["instance_id"]
-    root = Path(tempfile.mkdtemp(prefix="hrp_"))
-    try:
-        base = root / "base"
-        snapshot = next((d / f"{iid}.tar.gz" for d in SNAPSHOT_DIRS if (d / f"{iid}.tar.gz").is_file()), None)
-        if snapshot is not None:
-            extract_base_tree(snapshot, base)
-        elif not fetch_base_tree(task["repo"], task["base_commit"], base):
-            return {"instance_id": iid, "error": "FETCH_FAIL"}
-
-        patches = [held for held in held_patches(task) if with_extras or held[2]]
-        primary = {kind: entry for kind, entry, is_primary in patches if is_primary}
-        rows: dict[str, list[dict[str, Any]]] = {shown_arm: [], HIDDEN_ARM: []}
-        for idx, (kind, entry, is_primary) in enumerate(patches):
-            patched = root / f"cand_{idx}"
-            shutil.copytree(base, patched, symlinks=True)
-            if not apply_patch(entry["patch"], patched):
-                return {"instance_id": iid, "error": f"PATCH_APPLY_FAIL:{entry['patch_sha256'][:12]}"}
-            task_input = TaskInput(
-                task_id=iid,
-                repo=task["repo"],
-                problem_statement=task["problem_statement"],
-                base_workdir=base,
-                candidate_patch=entry["patch"],
-                candidate_workdir=patched,
-            )
-            other = primary["buggy" if kind == "clean" else "clean"]
-            for arm in (shown_arm, HIDDEN_ARM) if is_primary else (shown_arm,):
-                pack = build_context_pack(task_input, arm, tokenizer=tokenizer, system_prompt=system_prompt)
-                rows[arm].append({
-                    "instance_id": iid,
-                    "repo": task["repo"],
-                    "base_commit": task["base_commit"],
-                    "created_at": task["created_at"],
-                    "bucket": task["bucket"],
-                    "install_mode": task["install_mode"],
-                    "is_core60": task.get("is_core60", False),
-                    "test_slice": task.get("test_slice", ""),
-                    "candidate_is_clean": kind == "clean",
-                    "candidate_patch_sha256": entry["patch_sha256"],
-                    "candidate_source": entry["pair_group"],
-                    "same_source_pair": task["same_source"] if is_primary else entry["pair_group"] == other["pair_group"],
-                    "arm": arm,
-                    "total_tokens": pack.total_tokens,
-                    "pack_sha256": pack.pack_sha256,
-                    "system_content": pack.prompt_messages[0]["content"],
-                    "user_content": pack.prompt_messages[1]["content"],
-                })
-            shutil.rmtree(patched, ignore_errors=True)
-        return {"instance_id": iid, "rows": rows}
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-
-
 @app.function(image=image, cpu=4.0, memory=8192, timeout=3600, volumes={str(VOL_ROOT): vol})
 def pack_shard(out_name: str, split: str, shard_idx: int, tasks: list[dict[str, Any]], shown_arm: str, wording: str) -> dict[str, str]:
     """Pack one shard of tasks, save the rows on the volume and return each task's error, empty when it packed."""
@@ -130,8 +64,11 @@ def pack_shard(out_name: str, split: str, shard_idx: int, tasks: list[dict[str, 
     tokenizer = ReferenceTokenizer(tokenizer_path=Path("/tmp/qwen25_coder_tokenizer.json"), allow_download=True)
 
     def pack(task: dict[str, Any]) -> dict[str, Any]:
+        name = f"{task['instance_id']}.tar.gz"
+        snapshot = next((d / name for d in SNAPSHOT_DIRS if (d / name).is_file()), None)
         return pack_task(
-            task, shown_arm=shown_arm, system_prompt=WORDINGS[wording], tokenizer=tokenizer, with_extras=split == "train"
+            task, snapshot=snapshot, shown_arm=shown_arm, system_prompt=WORDINGS[wording],
+            tokenizer=tokenizer, with_extras=split == "train"
         )
 
     with ThreadPoolExecutor(max_workers=4) as pool:

@@ -5,6 +5,7 @@ and `adapter_model.safetensors` onto its BF16 base model (`unsloth/gpt-oss-20b-B
 directory for bit-exact vLLM serving or Round-2 RL initialization.
 
 Supports chained adapters via optional `parent_adapter_chain.json` (list of ancestor adapter paths applied in order).
+Entries beginning with `./parents/` refer to directories inside the top adapter's snapshot.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ import shutil
 import time
 from pathlib import Path
 from typing import Any
+
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja")
+CHAIN_FILE = "parent_adapter_chain.json"
 
 
 def _ensure_use_cache_true(model_dir: Path) -> None:
@@ -56,6 +60,38 @@ def _resolve_adapter_dir(model_ref: str) -> Path | None:
     except Exception:
         pass
     return None
+
+
+def parent_refs(adapter: Path) -> list[str]:
+    manifest = adapter / CHAIN_FILE
+    refs = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else []
+    if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+        raise ValueError(f"Expected an ordered list of adapter references in {manifest}")
+    if len(refs) != len(set(refs)):
+        raise ValueError(f"Duplicate parent in {manifest}")
+    return refs
+
+
+def resolve_adapter_chain(adapter: Path) -> list[Path]:
+    chain = []
+    for ref in parent_refs(adapter):
+        if ref.startswith("./"):
+            # Check directories only. HF cache files are links to the snapshot's blob store.
+            path = (adapter / ref).resolve()
+            if (
+                not ref.startswith("./parents/")
+                or ".." in ref.split("/")
+                or "\\" in ref
+                or not path.is_relative_to(adapter.resolve() / "parents")
+            ):
+                raise ValueError(f"Unsafe bundled adapter reference: {ref}")
+            parent = _resolve_adapter_dir(str(path)) if path.is_dir() else None
+        else:
+            parent = _resolve_adapter_dir(ref)
+        if parent is None:
+            raise FileNotFoundError(f"Ancestor adapter missing: {ref}")
+        chain.append(parent)
+    return [*chain, adapter]
 
 
 def _load_lora_deltas(adapter_dirs: list[Path]) -> tuple[str, dict[str, list[tuple[Any, Any, float]]]]:
@@ -102,21 +138,11 @@ def materialize_model_if_adapter(model_ref: str, tag: str, work_root: Path = Pat
     if ad_dir is None:
         return model_ref, False
 
-    import torch
     from huggingface_hub import snapshot_download
     from safetensors.torch import load_file, save_file
 
     t0 = time.monotonic()
-    chain: list[Path] = []
-    chain_file = ad_dir / "parent_adapter_chain.json"
-    if chain_file.is_file():
-        for anc in json.loads(chain_file.read_text(encoding="utf-8")):
-            anc_p = _resolve_adapter_dir(str(anc))
-            if anc_p is None:
-                raise FileNotFoundError(f"Ancestor adapter missing: {anc}")
-            chain.append(anc_p)
-    chain.append(ad_dir)
-
+    chain = resolve_adapter_chain(ad_dir)
     base_id, deltas = _load_lora_deltas(chain)
     base_dir = Path(base_id) if Path(base_id).is_dir() else Path(snapshot_download(base_id, token=os.environ.get("HF_TOKEN")))
 
@@ -131,7 +157,7 @@ def materialize_model_if_adapter(model_ref: str, tag: str, work_root: Path = Pat
             continue
         if f.is_file():
             shutil.copy2(f, out_dir / f.name)
-    for extra in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"):
+    for extra in TOKENIZER_FILES:
         if (ad_dir / extra).is_file():
             shutil.copy2(ad_dir / extra, out_dir / extra)
 
