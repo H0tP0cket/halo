@@ -35,8 +35,6 @@ else:
     from artifact_cache import cache_hit, generation_digest, publish_cache, validate_prompts, validate_rollouts
     from rollout_capture import capture_completion
 
-_HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
-_HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
 PROMPT_DATE = "2026-12-08"
 _DATE_LINE_RE = re.compile(r"Current date: \d{4}-\d{2}-\d{2}\n")
 _SYSTEM_MESSAGE_END = "<|end|>"
@@ -56,24 +54,6 @@ def render_verifier_prompt(tokenizer: Any, system_content: str, user_content: st
     system_message = _DATE_LINE_RE.sub(f"Current date: {PROMPT_DATE}\n", system_message)
     system_message = system_message.replace(_TOOL_CHANNEL_LINE, "")
     return system_message + end + rest
-
-
-def parse_harmony_output(raw_text: str, hit_max_tokens: bool) -> dict[str, Any]:
-    cut = raw_text
-    for marker in ("<|return|>", "<|endoftext|>", "<|call|>"):
-        if marker in cut:
-            cut = cut.split(marker, 1)[0]
-    an_matches = _HARMONY_ANALYSIS_RE.findall(cut)
-    fn_matches = _HARMONY_FINAL_RE.findall(cut)
-    analysis_text = an_matches[-1].strip() if an_matches else ""
-    final_text = fn_matches[-1].strip() if fn_matches else ""
-    if not final_text and "<|channel|>" not in cut:
-        final_text = cut.strip()
-    if hit_max_tokens:
-        return {"analysis_text": analysis_text, "final_text": final_text, "is_abstain": False, "is_truncated": True}
-    if final_text.strip() == "PASS":
-        return {"analysis_text": analysis_text, "final_text": "PASS", "is_abstain": True, "is_truncated": False}
-    return {"analysis_text": analysis_text, "final_text": final_text, "is_abstain": False, "is_truncated": False}
 
 
 def wait_for_health(base_url: str, proc: subprocess.Popen[Any], timeout_s: int = 420) -> None:
@@ -261,14 +241,6 @@ def main() -> None:
                     if args.thinking_token_budget > 0:
                         body["thinking_token_budget"] = args.thinking_token_budget
                     resp = post_completion(base_url, body, timeout_s=600)
-                    ch = resp["choices"][0]
-                    usage = resp.get("usage") or {}
-                    raw_text = ch.get("text") or ""
-                    out_tok = int(usage.get("completion_tokens") or 0)
-                    in_tok = int(usage.get("prompt_tokens") or len(pids))
-                    finish_reason = str(ch.get("finish_reason") or "")
-                    hit_max = (finish_reason == "length") or (out_tok >= args.max_new_tokens)
-                    parsed = parse_harmony_output(raw_text, hit_max)
                     return {
                         **capture_completion(body, resp),
                         "prompt_idx": p_idx,
@@ -284,17 +256,6 @@ def main() -> None:
                         "candidate_source": str(it.get("candidate_source", "")),
                         "pack_sha256": str(it.get("pack_sha256", "")),
                         "ok": True,
-                        "content": parsed["final_text"],
-                        "reasoning_content": parsed["analysis_text"],
-                        "output_tokens": out_tok,
-                        "input_tokens": in_tok,
-                        "finish_reason": finish_reason,
-                        "hit_max_tokens": hit_max,
-                        "is_truncated": bool(parsed["is_truncated"]),
-                        "truncated_length": hit_max,
-                        "is_abstain": bool(parsed["is_abstain"]),
-                        "raw_text_len": len(raw_text),
-                        "has_call_token": "<|call|>" in raw_text,
                     }
 
                 work = list(zip(items, rendered_ids))

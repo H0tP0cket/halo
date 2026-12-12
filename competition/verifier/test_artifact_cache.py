@@ -87,7 +87,7 @@ class GenerationIntegrationTest(unittest.TestCase):
                 model_id=str(model),
                 temperature=0.6,
                 top_p=0.95,
-                max_new_tokens=10,
+                max_new_tokens=2,
                 concurrency=1,
             )
             tok = MagicMock()
@@ -98,11 +98,12 @@ class GenerationIntegrationTest(unittest.TestCase):
             server.__enter__.return_value = server
             server.status = 200
             calls = []
+            completion = [7, 5]
 
             def respond(req, timeout):
                 if not isinstance(req, str):
                     body = json.loads(req.data)
-                    if body["max_tokens"] == 10:
+                    if body["max_tokens"] == 2:
                         self.assertTrue(body["return_token_ids"])
                         calls.append(body)
                         server.read.return_value = json.dumps(
@@ -111,7 +112,7 @@ class GenerationIntegrationTest(unittest.TestCase):
                                 "choices": [
                                     {
                                         "prompt_token_ids": body["prompt"],
-                                        "token_ids": [7, 5],
+                                        "token_ids": completion,
                                         "text": "PASS",
                                         "finish_reason": "stop",
                                     }
@@ -144,3 +145,9 @@ class GenerationIntegrationTest(unittest.TestCase):
                 out.write_text("{}\n")
                 runner._worker_rollout(args)
                 self.assertEqual(len(calls), 4)
+                args.seed_base += 1
+                completion.pop()
+                archived = out.read_bytes()
+                with self.assertRaisesRegex(ValueError, "token_ids has 1 tokens"):
+                    runner._worker_rollout(args)
+                self.assertEqual(out.read_bytes(), archived)

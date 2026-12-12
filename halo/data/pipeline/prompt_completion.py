@@ -59,9 +59,20 @@ def _close_completions(
     return [ids[:max_completion_length] for ids in closed]
 
 
+def _sampled_ids(record: dict[str, list[int]], limit: int | None, vocabulary_size: int) -> list[int]:
+    if not isinstance(record, dict) or set(record) != {"sampled_token_ids"}:
+        raise ValueError("A sampled prompt and all its completions must contain only sampled_token_ids")
+    ids = record["sampled_token_ids"]
+    if not isinstance(ids, list) or not ids or any(type(i) is not int or not 0 <= i < vocabulary_size for i in ids):
+        raise ValueError("Expected nonempty sampled_token_ids within the tokenizer vocabulary")
+    if is_bounded_length(limit) and len(ids) > limit:
+        raise ValueError(f"Refusing to truncate {len(ids)} sampled tokens to {limit}")
+    return ids
+
+
 def tokenize_prompt_completions(
-    prompt: str,
-    completions: Sequence[str],
+    prompt: str | dict[str, list[int]],
+    completions: Sequence[str] | Sequence[dict[str, list[int]]],
     tokenizer: PreTrainedTokenizerBase,
     *,
     max_prompt_length: int | None,
@@ -73,6 +84,13 @@ def tokenize_prompt_completions(
     """Token ids under the two budgets (unset or non-positive = no cap). ``joint_boundary`` splits at one prompt
     length; otherwise each completion tokenizes alone, as a stored rollout was sampled. BOS goes where the
     post-processor would emit one, before the prompt is cut by ``truncation_mode``."""
+    if isinstance(prompt, dict):
+        if joint_boundary:
+            raise ValueError("Sampled token IDs require a fixed prompt boundary")
+        size = len(tokenizer)
+        return _sampled_ids(prompt, max_prompt_length, size), [
+            _sampled_ids(record, max_completion_length, size) for record in completions
+        ]
     if joint_boundary:
         prompt_ids, _, completion_ids = _split_jointly(prompt, completions, tokenizer)
     else:

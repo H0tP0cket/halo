@@ -39,6 +39,11 @@ from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
 def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
+    # A sampled prompt already includes the generation boundary. A length cut may end mid-turn.
+    if isinstance(row["prompt"], dict) and "sampled_token_ids" in row["prompt"]:
+        if tools_field or reasoning_effort_field:
+            raise ValueError("Already sampled token IDs cannot be re-rendered with template fields")
+        return row
     reject_image_content(row["prompt"], "offline GRPO field 'prompt'")
     for completion in row["completions"]:
         reject_image_content(completion, "offline GRPO field 'completions'")

@@ -5,25 +5,27 @@ tasks, and packs exact `P0` (`build_context_pack`, `arm='pre_plus_diff'`, `token
 locally for the 53 newly verified deployment-stripped HF paired tasks.
 
 Outputs (strictly separated by repo-disjoint `train_dev_split_v4_2.json`):
-  - `splits_v4/prompts_v4_2/train_core_paired_p0.jsonl` (431 tasks x 2 sides = 862 prompts)
-  - `splits_v4/prompts_v4_2/train_dev_paired_p0.jsonl`  ( 48 tasks x 2 sides =  96 prompts)
+  - `splits_v4/prompts_v4_2_unverified/train_core_paired_p0.jsonl` (431 tasks x 2 sides = 862 prompts)
+  - `splits_v4/prompts_v4_2_unverified/train_dev_paired_p0.jsonl`  ( 48 tasks x 2 sides =  96 prompts)
+
+Keep historical prompts_v4_2 together with their original generations. Use these outputs for fresh sampling only.
 """
 from __future__ import annotations
 
 import json
 import shutil
 import subprocess
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-_THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
+if __package__:
+    from .harness import context_pack
+else:
+    from harness import context_pack
 
-from harness.context_pack import ReferenceTokenizer, TaskInput, build_context_pack
+TREE_CACHE = Path("/tmp/v42_paired_trees")
 
 
 def shallow_checkout(repo: str, base_commit: str, dest: Path) -> bool:
@@ -50,11 +52,11 @@ def main() -> None:
     t0 = time.monotonic()
     v4 = Path.home() / ".halo_verifier_runs" / "splits_v4"
     v3 = Path.home() / ".halo_verifier_runs" / "splits_v3"
-    out_dir = v4 / "prompts_v4_2"
+    out_dir = v4 / "prompts_v4_2_unverified"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     split = json.loads((v4 / "train_dev_split_v4_2.json").read_text(encoding="utf-8"))
-    dev_repos = set(split["dev_repo_list"])
+    dev_repos = {repo.lower() for repo in split["dev_repo_list"]}
     tasks = [json.loads(ln) for ln in (v4 / "train_tasks_v4_2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     paired = [r for r in tasks if r.get("clean_patch") and r.get("buggy_patch")]
 
@@ -73,11 +75,10 @@ def main() -> None:
     ]
     print(f"[PACK P0 v4.2] Paired={len(paired)} | reusing v3={len(paired)-len(need_pack)} | fresh P0 pack={len(need_pack)}", flush=True)
 
-    cache_dir = Path("/tmp/v42_paired_trees")
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    TREE_CACHE.mkdir(parents=True, exist_ok=True)
 
     def _co(r: dict[str, Any]) -> tuple[str, Path | None]:
-        dest = cache_dir / r["instance_id"].replace("/", "__")
+        dest = TREE_CACHE / r["instance_id"].replace("/", "__")
         return r["instance_id"], dest if shallow_checkout(r["repo"], r["base_commit"], dest) else None
 
     trees: dict[str, Path] = {}
@@ -87,10 +88,11 @@ def main() -> None:
                 trees[iid] = pth
     print(f"[PACK P0 v4.2] Checked out {len(trees)}/{len(need_pack)} new repos in {time.monotonic()-t0:.1f}s", flush=True)
 
-    tok = ReferenceTokenizer()
+    tok = context_pack.ReferenceTokenizer()
     core_prompts: list[dict[str, Any]] = []
     dev_prompts: list[dict[str, Any]] = []
-    skipped = 0
+    if len(trees) != len(need_pack):
+        raise RuntimeError("Incomplete P0 checkouts would shift prompt indices. No prompt files written.")
 
     for r in sorted(paired, key=lambda x: x["instance_id"]):
         iid = r["instance_id"]
@@ -103,14 +105,13 @@ def main() -> None:
             key = (iid, is_clean, sha)
             if key in v3_by_key:
                 base_pr = dict(v3_by_key[key])
+                if base_pr["base_commit"] != r["base_commit"]:
+                    raise ValueError(f"Stale cached commit for {iid}")
                 base_pr["split_partition"] = "train_dev" if is_dev else "train_core"
                 base_pr["v4_origin"] = r.get("v4_origin", "v3_sealed_realpairs")
                 target_list.append(base_pr)
             else:
-                if iid not in trees:
-                    skipped += 1
-                    continue
-                ti = TaskInput(
+                ti = context_pack.TaskInput(
                     task_id=iid,
                     repo=r["repo"],
                     problem_statement=r["problem_statement"],
@@ -118,7 +119,9 @@ def main() -> None:
                     candidate_patch=pinfo["patch"],
                     candidate_workdir=None,
                 )
-                pack = build_context_pack(ti, "pre_plus_diff", tokenizer=tok, token_budget=20000)
+                pack = context_pack.build_context_pack(
+                    ti, "pre_plus_diff", tokenizer=tok, system_prompt=context_pack.SYSTEM_PROMPT_UNVERIFIED_PATCH
+                )
                 target_list.append({
                     "instance_id": iid,
                     "repo": r["repo"],
@@ -142,6 +145,8 @@ def main() -> None:
                 })
 
     # Assign contiguous deterministic prompt_idx within each partition
+    for prompt in core_prompts + dev_prompts:
+        context_pack.validate_p0_prompt(prompt)
     for name, plist in (("train_core_paired_p0.jsonl", core_prompts), ("train_dev_paired_p0.jsonl", dev_prompts)):
         out_p = out_dir / name
         with out_p.open("w", encoding="utf-8") as fh:
@@ -156,7 +161,7 @@ def main() -> None:
         "train_dev_prompts": len(dev_prompts),
         "train_dev_broken": sum(1 for x in dev_prompts if not x["candidate_is_clean"]),
         "train_dev_clean": sum(1 for x in dev_prompts if x["candidate_is_clean"]),
-        "skipped": skipped,
+        "skipped": 0,
         "elapsed_sec": round(time.monotonic() - t0, 1),
         "out_dir": str(out_dir),
     }, indent=2), flush=True)

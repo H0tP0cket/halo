@@ -372,6 +372,7 @@ def _worker_regrade(args: argparse.Namespace) -> None:
     sys.path.insert(0, str(job_dir / "code"))
     from harness.env_provisioner import EnvProvisioner
     from harness.grader import ExecutionCache, VerifierGrader
+    from harness.replay import replay_winner
 
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     shard_spec = json.loads((job_dir / f"in_shard_{args.shard_idx}.json").read_text(encoding="utf-8"))
@@ -445,53 +446,7 @@ def _worker_regrade(args: argparse.Namespace) -> None:
             else:
                 env = prov.provision(**patches)
 
-            variants = {
-                "buggy": env.candidate,
-                "clean": env.clean_candidate,
-                "extra_buggy": env.other_buggy[0] if env.other_buggy else None,
-                "extra_clean": env.pool[0] if env.pool else None,
-            }
-            rows: list[dict[str, Any]] = []
-            for winner in bundle["winners"]:
-                code = winner["extracted_code"]
-                sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
-                outcomes: dict[str, str] = {}
-                for slot, variant in variants.items():
-                    if variant is None:
-                        outcomes[slot] = ""
-                        continue
-                    res, _ = grader._run_test_code_on_variant(env=env, variant=variant, test_code=code, test_sha=sha)
-                    outcomes[slot] = res.outcome.value
-                other_buggy_outcomes: list[str] = []
-                for idx_ob, ob_var in enumerate(env.other_buggy or []):
-                    if idx_ob == 0 and outcomes.get("extra_buggy"):
-                        other_buggy_outcomes.append(outcomes["extra_buggy"])
-                    else:
-                        res_ob, _ = grader._run_test_code_on_variant(env=env, variant=ob_var, test_code=code, test_sha=sha)
-                        other_buggy_outcomes.append(res_ob.outcome.value)
-                pool_outcomes: list[str] = []
-                for idx_pl, pl_var in enumerate(env.pool or []):
-                    if idx_pl == 0 and outcomes.get("extra_clean"):
-                        pool_outcomes.append(outcomes["extra_clean"])
-                    else:
-                        res_pl, _ = grader._run_test_code_on_variant(env=env, variant=pl_var, test_code=code, test_sha=sha)
-                        pool_outcomes.append(res_pl.outcome.value)
-                n_ob = len(other_buggy_outcomes)
-                n_ob_killed = sum(1 for o in other_buggy_outcomes if o == "FAIL")
-                n_pl = len(pool_outcomes)
-                all_clean_pass = (outcomes.get("clean") in ("PASS", "")) and all(o == "PASS" for o in pool_outcomes)
-                rows.append({
-                    **{k: v for k, v in winner.items() if k != "extracted_code"},
-                    "outcomes": outcomes,
-                    "other_buggy_outcomes": other_buggy_outcomes,
-                    "pool_outcomes": pool_outcomes,
-                    "n_other_buggy": n_ob,
-                    "n_other_buggy_killed": n_ob_killed,
-                    "other_buggy_kill_rate": (n_ob_killed / n_ob) if n_ob else None,
-                    "n_extra_clean": n_pl,
-                    "all_clean_siblings_pass": all_clean_pass,
-                })
-            return rows
+            return [replay_winner(grader, env, task, winner) for winner in bundle["winners"]]
         except Exception as exc:
             return [
                 {
@@ -741,6 +696,7 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                 "instance_id": row["instance_id"],
                 "arm": row.get("arm", ""),
                 "candidate_is_clean": bool(row["candidate_is_clean"]),
+                "candidate_patch_sha256": row.get("candidate_patch_sha256"),
                 "tier": row["tier"],
                 "cand_outcome": row.get("cand_outcome", ""),
                 "code_sha256": hashlib.sha256(row["extracted_code"].encode()).hexdigest(),

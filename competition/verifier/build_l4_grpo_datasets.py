@@ -36,6 +36,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from training_admission import add_admission_option, check_prompt, index_replays, locked_exclusions, replay_status  # noqa: E402
 from harness import OMIT_FROM_RL_TIERS  # noqa: E402
 from harness.preflight import audit_offline_grpo_rows, compute_halo_advantages  # noqa: E402
 
@@ -99,10 +100,10 @@ def main() -> None:
     ap.add_argument("--regrade-jsonl", type=Path, required=True)
     ap.add_argument("--train-dev-split", type=Path, required=True)
     ap.add_argument("--val-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v3/val_tasks.jsonl")
-    ap.add_argument("--test-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v2/test_tasks.jsonl")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--pilot-n", type=int, default=80)
     ap.add_argument("--seed", type=int, default=42)
+    add_admission_option(ap)
     args = ap.parse_args()
 
     prompts_list = _load_jsonl(args.prompts_jsonl)
@@ -112,19 +113,16 @@ def main() -> None:
     dev_repos = {r.lower() for r in split_info["dev_repo_list"]}
 
     val_tasks = _load_jsonl(args.val_tasks_jsonl)
-    test_tasks = _load_jsonl(args.test_tasks_jsonl)
-    forbid_ids = {t["instance_id"] for t in val_tasks} | {t["instance_id"] for t in test_tasks}
+    test_ids, test_repos = locked_exclusions(args)
+    forbid_ids = {t["instance_id"] for t in val_tasks} | test_ids
     forbid_repos = (
         dev_repos
         | {t["repo"].lower() for t in val_tasks}
-        | {t["repo"].lower() for t in test_tasks}
+        | test_repos
     )
 
     graded = _load_jsonl(args.graded_jsonl)
-    regrade_rows = _load_jsonl(args.regrade_jsonl)
-    regrade_by_key: dict[tuple[int, int], dict[str, Any]] = {}
-    for rr in regrade_rows:
-        regrade_by_key[(int(rr["prompt_idx"]), int(rr["sample_idx"]))] = rr
+    regrade_by_key = index_replays(_load_jsonl(args.regrade_jsonl), args.graded_jsonl)
 
     by_prompt: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for r in graded:
@@ -163,6 +161,7 @@ def main() -> None:
         itt_counts["assigned_rollouts"] += len(rlist)
 
         kept_comp: list[list[dict[str, str]]] = []
+        kept_refs = []
         kept_bin_rew: list[float] = []
         kept_shp_rew: list[float] = []
         kept_eff_tiers: list[str] = []
@@ -173,6 +172,7 @@ def main() -> None:
         n_clean_exec = 0
 
         for r in rlist:
+            check_prompt(r, pr)
             sidx = int(r.get("sample_idx", 0))
             tier = str(r.get("tier") or "")
             if not r.get("ok", True):
@@ -183,7 +183,7 @@ def main() -> None:
                 itt_counts[f"omit_{tier}"] += 1
                 drop_stats[f"omit_{tier}"] += 1
                 continue
-            if r.get("gold_leak_flagged"):
+            if r.get("gold_leak_flagged") or (not args.legacy_admission and r.get("test_patch_leak_hits")):
                 itt_counts["omit_gold_leak"] += 1
                 drop_stats["omit_gold_leak"] += 1
                 continue
@@ -197,17 +197,14 @@ def main() -> None:
             shp_rew = -1.0
             kill_rate: float | None = None
 
-            if is_raw_win:
+            if is_raw_win or (not args.legacy_admission and tier == "REPRO"):
                 rr = regrade_by_key.get((pidx, sidx))
-                if rr is None:
-                    itt_counts["omit_missing_regrade"] += 1
-                    drop_stats["omit_missing_regrade"] += 1
+                status = replay_status(r, rr, legacy=args.legacy_admission)
+                if status.startswith("omit_"):
+                    itt_counts[status] += 1
+                    drop_stats[status] += 1
                     continue
-                if rr.get("regrade_error") or not rr.get("outcomes"):
-                    itt_counts["omit_regrade_error"] += 1
-                    drop_stats["omit_regrade_error"] += 1
-                    continue
-                if not rr.get("all_clean_siblings_pass", False):
+                if status == "brittle":
                     # Certified-clean sibling veto: genuine brittle test -> failure (-1.0) in BOTH arms!
                     oc = rr.get("outcomes", {})
                     if oc.get("clean") == "FAIL":
@@ -217,7 +214,7 @@ def main() -> None:
                     eff_tier = "BRITTLE_CLEAN_SIBLING_FAIL"
                     bin_rew = -1.0
                     shp_rew = -1.0
-                else:
+                elif is_raw_win:
                     vetted_wins += 1
                     bin_rew = 1.0
                     oc = rr.get("outcomes", {})
@@ -241,6 +238,7 @@ def main() -> None:
             thinking = str(r.get("reasoning_content") or "").strip()
             final_txt = _format_final_content(r)
             kept_comp.append([{"role": "assistant", "thinking": thinking, "content": final_txt}])
+            kept_refs.append((int(r["sample_idx"]), r.get("capture_sha256")))
             kept_bin_rew.append(bin_rew)
             kept_shp_rew.append(shp_rew)
             kept_eff_tiers.append(eff_tier)
@@ -302,6 +300,7 @@ def main() -> None:
                 {"role": "user", "content": pr["user_content"]},
             ],
             "completions": kept_comp,
+            **({} if args.legacy_admission else {"rollout_refs": kept_refs, "pack_sha256": pr["pack_sha256"]}),
             "tiers": kept_eff_tiers,
         }
         l4_1_rows.append({**base_row, "rewards": kept_bin_rew})
@@ -364,6 +363,7 @@ def main() -> None:
     n_brk_grp = sum(1 for r in l4_1_rows if not r["candidate_is_clean"])
     n_cln_grp = sum(1 for r in l4_1_rows if r["candidate_is_clean"])
     summary = {
+        "admission": "legacy" if args.legacy_admission else "verified",
         "itt_counts": dict(itt_counts),
         "drop_stats": dict(drop_stats),
         "tier_counts_all_clean_exec": dict(tier_counts_kept),

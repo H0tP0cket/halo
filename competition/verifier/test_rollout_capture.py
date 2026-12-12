@@ -14,7 +14,7 @@ else:
 
 class RolloutCaptureTest(unittest.TestCase):
     def setUp(self):
-        self.body = {"prompt": [200006, 42], "seed": 123, "return_token_ids": True}
+        self.body = {"prompt": [200006, 42], "seed": 123, "return_token_ids": True, "max_tokens": 3}
         self.choice = {
             "prompt_token_ids": [200006, 42],
             "token_ids": [47, 81, 200002],
@@ -36,6 +36,30 @@ class RolloutCaptureTest(unittest.TestCase):
         self.assertEqual(row["prompt_token_ids"] + row["completion_token_ids"], [200006, 42, 47, 81, 200002])
         self.assertEqual(row["sampling_seed"], 123)
         self.assertEqual(row["stop_reason"], 200002)
+        self.assertEqual(row["reasoning_content"], "two")
+        self.assertEqual(row["content"], "PASS")
+
+    def test_natural_stop_at_cap_is_complete_except_in_legacy_replay(self):
+        row = capture_completion(self.body, self.response)
+        self.assertEqual(row["finish_reason"], "stop")
+        self.assertTrue(row["is_abstain"])
+        historical = capture_completion(self.body, self.response, legacy_truncation=True)
+        self.assertFalse(historical["is_abstain"])
+        for field in ("is_truncated", "truncated_length", "hit_max_tokens"):
+            self.assertFalse(row[field])
+            self.assertTrue(historical[field])
+
+    def test_unknown_reason_or_overrun_is_rejected(self):
+        for reason in ("", None, "abort", "error"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "finish_reason"):
+                choice = {**self.choice, "finish_reason": reason}
+                capture_completion(self.body, {**self.response, "choices": [choice]})
+        with self.assertRaisesRegex(ValueError, "max_tokens"):
+            capture_completion({**self.body, "max_tokens": 2}, self.response)
+
+    def test_conflicting_prompt_echo_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Conflicting prompt_token_ids"):
+            capture_completion(self.body, {**self.response, "prompt_token_ids": [1, 2]})
 
     def test_length_stop_preserves_unfinished_text_and_no_synthetic_terminal_id(self):
         self.response["prompt_token_ids"] = self.choice.pop("prompt_token_ids")
@@ -45,6 +69,9 @@ class RolloutCaptureTest(unittest.TestCase):
         self.assertEqual(row["raw_completion_text"], self.choice["text"])
         self.assertEqual(row["completion_token_ids"], [1, 2, 3])
         self.assertIsNone(row["stop_reason"])
+        self.assertTrue(row["is_truncated"])
+        self.assertEqual(row["content"], "")
+        self.assertEqual(row["reasoning_content"], "partial")
 
     def test_missing_ids_and_count_mismatch_are_rejected(self):
         for key in ("prompt_token_ids", "token_ids"):

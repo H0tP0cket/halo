@@ -21,6 +21,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from training_admission import add_admission_option, check_prompt, index_replays, locked_exclusions, replay_status  # noqa: E402
 from harness import OMIT_FROM_RL_TIERS  # noqa: E402
 from harness.preflight import audit_offline_grpo_rows  # noqa: E402
 
@@ -101,18 +102,18 @@ def main() -> None:
     ap.add_argument("--sources", required=True, help="Comma-separated tag:prompts:graded:regrade specs")
     ap.add_argument("--train-dev-split", type=Path, required=True)
     ap.add_argument("--val-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v3/val_tasks.jsonl")
-    ap.add_argument("--test-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v2/test_tasks.jsonl")
     ap.add_argument("--target-brk-cln-ratio", type=float, default=3.0, help="Target broken:clean surviving group ratio (<=0 disables subsampling)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=42)
+    add_admission_option(ap)
     args = ap.parse_args()
 
     split_info = json.loads(args.train_dev_split.read_text(encoding="utf-8"))
     dev_repos = {r.lower() for r in split_info["dev_repo_list"]}
     val_tasks = _load_jsonl(args.val_tasks_jsonl)
-    test_tasks = _load_jsonl(args.test_tasks_jsonl)
-    forbid_ids = {t["instance_id"] for t in val_tasks} | {t["instance_id"] for t in test_tasks}
-    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | {t["repo"].lower() for t in test_tasks}
+    test_ids, test_repos = locked_exclusions(args)
+    forbid_ids = {t["instance_id"] for t in val_tasks} | test_ids
+    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | test_repos
 
     itt_counts: Counter[str] = Counter()
     drop_stats: Counter[str] = Counter()
@@ -130,7 +131,7 @@ def main() -> None:
         tag, pr_p, gr_p, rg_p = spec.split(":", 3)
         prompts_by_idx = {int(r["prompt_idx"]): r for r in _load_jsonl(Path(pr_p).expanduser())}
         graded = _load_jsonl(Path(gr_p).expanduser())
-        regrade_by_key = {(int(rr["prompt_idx"]), int(rr["sample_idx"])): rr for rr in _load_jsonl(Path(rg_p).expanduser())}
+        regrade_by_key = index_replays(_load_jsonl(Path(rg_p).expanduser()), Path(gr_p))
 
         by_prompt: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for r in graded:
@@ -154,6 +155,7 @@ def main() -> None:
             itt_counts[f"{tag}_assigned_rollouts"] += len(rlist)
 
             kept_comp: list[list[dict[str, str]]] = []
+            kept_refs = []
             kept_rew: list[float] = []
             kept_tiers: list[str] = []
             raw_catches = 0
@@ -161,6 +163,7 @@ def main() -> None:
             n_clean_exec = 0
 
             for r in rlist:
+                check_prompt(r, pr)
                 sidx = int(r.get("sample_idx", 0))
                 tier = str(r.get("tier") or "")
                 if not r.get("ok", True):
@@ -169,7 +172,7 @@ def main() -> None:
                 if tier in OMIT_FROM_RL_TIERS or r.get("reward") is None:
                     itt_counts[f"omit_{tier}"] += 1
                     continue
-                if r.get("gold_leak_flagged"):
+                if r.get("gold_leak_flagged") or (not args.legacy_admission and r.get("test_patch_leak_hits")):
                     itt_counts["omit_gold_leak"] += 1
                     continue
 
@@ -179,19 +182,17 @@ def main() -> None:
 
                 eff_tier = tier
                 bin_rew = -1.0
-                if is_raw_win:
+                if is_raw_win or (not args.legacy_admission and tier == "REPRO"):
                     rr = regrade_by_key.get((pidx, sidx))
-                    if rr is None:
-                        itt_counts["omit_missing_regrade"] += 1
+                    status = replay_status(r, rr, legacy=args.legacy_admission)
+                    if status.startswith("omit_"):
+                        itt_counts[status] += 1
                         continue
-                    if rr.get("regrade_error") or not rr.get("outcomes"):
-                        itt_counts["omit_regrade_error"] += 1
-                        continue
-                    if not rr.get("all_clean_siblings_pass", False):
+                    if status == "brittle":
                         itt_counts["veto_clean_sibling_fail"] += 1
                         eff_tier = "BRITTLE_CLEAN_SIBLING_FAIL"
                         bin_rew = -1.0
-                    else:
+                    elif is_raw_win:
                         vetted_wins += 1
                         bin_rew = 1.0
 
@@ -199,6 +200,7 @@ def main() -> None:
                 thinking = str(r.get("reasoning_content") or "").strip()
                 final_txt = _format_final_content(r)
                 kept_comp.append([{"role": "assistant", "thinking": thinking, "content": final_txt}])
+                kept_refs.append((int(r["sample_idx"]), r.get("capture_sha256")))
                 kept_rew.append(bin_rew)
                 kept_tiers.append(eff_tier)
                 tier_counts_kept[eff_tier] += 1
@@ -233,6 +235,7 @@ def main() -> None:
                     {"role": "user", "content": pr["user_content"]},
                 ],
                 "completions": kept_comp,
+                **({} if args.legacy_admission else {"rollout_refs": kept_refs, "pack_sha256": pr["pack_sha256"]}),
                 "rewards": kept_rew,
                 "tiers": kept_tiers,
             }
@@ -286,6 +289,7 @@ def main() -> None:
     n_brk = len(all_broken_groups)
     n_cln = len(kept_clean_groups)
     summary = {
+        "admission": "legacy" if args.legacy_admission else "verified",
         "saved_to": str(out_jsonl),
         "target_brk_cln_ratio": args.target_brk_cln_ratio,
         "actual_brk_cln_ratio": round(n_brk / max(1, n_cln), 3),

@@ -22,7 +22,7 @@ import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from . import (
     EXPOSURE_ARMS,
@@ -320,6 +320,18 @@ SYSTEM_PROMPT_BOTTLENECK_CALL1 = (
     "describing a behavioral requirement or boundary condition from the issue to test. "
     "Do NOT include any code, assertions, operators, backticks, diffs, or internal patch symbol names."
 )
+
+
+def _prompt_hash(arm: str, system: str, user: str) -> str:
+    return hashlib.sha256(f"{arm}\n{system}\n{user}".encode("utf-8")).hexdigest()
+
+
+def validate_p0_prompt(row: dict[str, Any]) -> None:
+    """Require Val's patch-visible instruction and check the cached prompt text before new rollouts."""
+    if row["arm"] != "pre_plus_diff" or row["system_content"] != SYSTEM_PROMPT_UNVERIFIED_PATCH:
+        raise ValueError(f"P0 instruction or arm mismatch for {row['instance_id']}")
+    if row["pack_sha256"] != _prompt_hash(row["arm"], row["system_content"], row["user_content"]):
+        raise ValueError(f"P0 pack hash mismatch for {row['instance_id']}")
 
 
 def sanitize_bottleneck_hint(
@@ -679,9 +691,7 @@ def build_context_pack(
 
     messages = [sys_msg, {"role": "user", "content": user_content}]
     total_toks = sys_tokens + tokenizer.count_tokens(user_content)
-    pack_sha = hashlib.sha256(
-        (arm + "\n" + system_prompt + "\n" + user_content).encode("utf-8")
-    ).hexdigest()
+    pack_sha = _prompt_hash(arm, system_prompt, user_content)
 
     # Anti-leakage runtime guard for ALL zero-candidate-code arms (`none`, `location`, `bottleneck`)!
     if arm in ("none", "location", "bottleneck") and task.candidate_patch:

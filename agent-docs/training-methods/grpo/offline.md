@@ -29,6 +29,12 @@ Three conversational columns. A group is one **row**: put every completion of a 
 - A `tools_field` column is passed as `tools=`, and a `reasoning_effort_field` column as `reasoning_effort=`.
 - Every split, one passed to `evaluate()` included, must be a map-style `datasets.Dataset`: the sampler cuts rows by group, and anything else raises.
 
+For an exact replay of sampled tokens, store the prompt and each completion as an object
+with the single key `sampled_token_ids` and a nonempty list of integer IDs. Keep one reward per completion.
+Use the original tokenizer and include the generation boundary in the prompt. This path skips rendering
+and preserves the sampled IDs, including unfinished turns. It adds no BOS or EOS and rejects sequences over
+either configured cap. Use one format per dataset, with no template field overrides or generated eval examples.
+
 `scripts/inference/reward_model/rejection_sample.py` emits this shape with `--output_format offline_grpo`. `scripts/before_training/score_offline_grpo.py` writes the `rewards` of rows that carry only `prompt` and `completions` with any reward terms, a `whitecircle` term included ([Offline GRPO](rewards/whitecircle.md#offline-grpo)).
 
 ## Configuration

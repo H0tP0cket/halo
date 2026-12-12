@@ -37,8 +37,6 @@ else:
 DEFAULT_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
 BUCKET_ID = "sidsri06/halo-runs"
 
-_HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
-_HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
 PROMPT_DATE = "2026-12-08"
 _DATE_LINE_RE = re.compile(r"Current date: \d{4}-\d{2}-\d{2}\n")
 _SYSTEM_MESSAGE_END = "<|end|>"
@@ -69,24 +67,6 @@ def _render_verifier_prompt(tok: Any, sys_txt: str, usr_txt: str, reasoning_effo
     sys_msg = _DATE_LINE_RE.sub(f"Current date: {PROMPT_DATE}\n", sys_msg)
     sys_msg = sys_msg.replace(_TOOL_CHANNEL_LINE, "")
     return sys_msg + end + rest
-
-
-def _parse_harmony(raw_text: str, hit_max: bool) -> dict[str, Any]:
-    cut = raw_text
-    for m in ("<|return|>", "<|endoftext|>", "<|call|>"):
-        if m in cut:
-            cut = cut.split(m, 1)[0]
-    an = _HARMONY_ANALYSIS_RE.findall(cut)
-    fn = _HARMONY_FINAL_RE.findall(cut)
-    analysis_text = an[-1].strip() if an else ""
-    final_text = fn[-1].strip() if fn else ""
-    if not final_text and "<|channel|>" not in cut:
-        final_text = cut.strip()
-    if hit_max:
-        return {"analysis_text": analysis_text, "final_text": final_text, "is_abstain": False, "is_truncated": True}
-    if final_text.strip() == "PASS":
-        return {"analysis_text": analysis_text, "final_text": "PASS", "is_abstain": True, "is_truncated": False}
-    return {"analysis_text": analysis_text, "final_text": final_text, "is_abstain": False, "is_truncated": False}
 
 
 def _worker_rollout(args: argparse.Namespace) -> None:
@@ -216,14 +196,6 @@ def _worker_rollout(args: argparse.Namespace) -> None:
             )
             with urllib.request.urlopen(req, timeout=600) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            ch = data["choices"][0]
-            raw_txt = str(ch.get("text") or "")
-            fin = str(ch.get("finish_reason") or "")
-            usage = data.get("usage") or {}
-            out_tok = int(usage.get("completion_tokens") or 0)
-            in_tok = int(usage.get("prompt_tokens") or len(pids))
-            hit_max = fin == "length" or out_tok >= args.max_new_tokens
-            parsed = _parse_harmony(raw_txt, hit_max)
             return {
                 **capture_completion(body, data),
                 "ok": True,
@@ -238,17 +210,6 @@ def _worker_rollout(args: argparse.Namespace) -> None:
                 "arm": pr.get("arm", "pre_plus_diff"),
                 "pack_sha256": pr.get("pack_sha256", ""),
                 "model": args.model_id,
-                "content": parsed["final_text"],
-                "reasoning_content": parsed["analysis_text"],
-                "raw_text_len": len(raw_txt),
-                "has_call_token": "<|call|>" in raw_txt,
-                "finish_reason": fin,
-                "hit_max_tokens": hit_max,
-                "truncated_length": hit_max,
-                "is_truncated": parsed["is_truncated"],
-                "is_abstain": parsed["is_abstain"],
-                "input_tokens": in_tok,
-                "output_tokens": out_tok,
             }
 
         recs: list[dict[str, Any]] = []

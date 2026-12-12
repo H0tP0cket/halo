@@ -1,16 +1,16 @@
 """Build train_tasks_v4_3.jsonl + Pack P0 Prompts & Cache Base Snapshots on Parallel HF CPU Jobs.
 
 Zero-Modal, 100% HF-Jobs-native pipeline:
-  1. Merges immutable `train_tasks_v4_2.jsonl` with deployment-parity verified patches from
-     `v43_harvest/verified_patches.jsonl` into `train_tasks_v4_3.jsonl` (Train-Core-disjoint ONLY;
+  1. After build_v42_p0_prompts.py, merges immutable `train_tasks_v4_2.jsonl` with verified patches from
+     `v43_harvest/verified_patches.jsonl` into `prompts_v4_3_unverified/train_tasks_v4_3.jsonl` (Train-Core-disjoint ONLY;
      0 overlap with Val, Test, or Train-Dev repos).
   2. Launches N parallel `cpu-upgrade` ($0.03/hr) HF Jobs that shallow-clone missing base commits,
      cache clean `.tar.gz` snapshots to `/vol/snapshots_all/{iid}.tar.gz`, and pack exact locked
      `P0` (`pre_plus_diff`, `token_budget=20000`) prompts + gold-file visibility metadata.
-  3. Downloads & merges:
-     - `prompts_v4_3/v43_all_new_p0_prompts.jsonl` (all newly verified v4.3 Train-Core prompts)
-     - `prompts_v4_3/v43_step1_rollout_prompts.jsonl` (`750` repo-diverse broken + all new clean)
-     - `prompts_v4_3/c2_hint_roster_600.json` (`450` FULL_GOLD_FILE v4.3 broken + `150` unsolved v4.2 0/8)
+  3. Downloads & merges into `prompts_v4_3_unverified/`, preserving archived prompts and their grades:
+     - `v43_all_new_p0_prompts.jsonl` (all newly verified v4.3 Train-Core prompts)
+     - `v43_step1_rollout_prompts.jsonl` (`750` repo-diverse broken + all new clean)
+     - `c2_hint_roster_600.json` (`450` FULL_GOLD_FILE v4.3 broken + `150` unsolved v4.2 0/8)
 """
 
 from __future__ import annotations
@@ -34,14 +34,23 @@ from typing import Any
 
 if __package__:
     from .artifact_cache import cache_hit, file_hash, fingerprint, publish_cache, require_keys
+    from .harness import context_pack
 else:
+    # On an HF worker the synced harness lives in the job directory's code/ subdirectory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "code"))
     from artifact_cache import cache_hit, file_hash, fingerprint, publish_cache, require_keys
+    from harness import context_pack
 
 BUCKET_ID = "sidsri06/halo-runs"
 HALO_HOPPER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 _DIFF_B_RE = re.compile(r"^\+\+\+ b/(.+)$", re.M)
 _FILE_HEADER = re.compile(r"^### File: ([^\n]+)\n```\w*\n", re.M)
 _CUT_MARKER = re.compile(r"^# \.\.\. \[(?:lines \d+-\d+ omitted|truncated)\]|^\.\.\. \(truncated", re.I | re.M)
+
+
+def _source_key(patch: dict[str, Any]) -> str:
+    # OpenHands is an agent tag when its underlying model isn't available.
+    return json.dumps([patch["source"], patch["model"]], separators=(",", ":"))
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -213,12 +222,12 @@ def _validate_packs(tasks, prompts, errors):
         if (task.get(slot) or {}).get("patch")
     )
     require_keys(prompts, expected, ("instance_id", "candidate_is_clean", "candidate_patch_sha256", "base_commit"))
+    for prompt in prompts:
+        context_pack.validate_p0_prompt(prompt)
 
 
 def _worker_pack(args: argparse.Namespace) -> None:
     job_dir = Path(args.job_dir)
-    sys.path.insert(0, str(job_dir / "code"))
-    from harness.context_pack import ReferenceTokenizer, TaskInput, build_context_pack
 
     out_shard = job_dir / f"out_shard_{args.shard_idx}.jsonl"
     err_shard = job_dir / f"err_shard_{args.shard_idx}.json"
@@ -233,7 +242,7 @@ def _worker_pack(args: argparse.Namespace) -> None:
 
     snap_dir = Path("/vol/snapshots_all")
     snap_dir.mkdir(parents=True, exist_ok=True)
-    tok = ReferenceTokenizer()
+    tok = context_pack.ReferenceTokenizer()
     t0 = time.monotonic()
 
     def _pack_one(task: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -267,7 +276,7 @@ def _worker_pack(args: argparse.Namespace) -> None:
                 pinfo = task.get(slot)
                 if not pinfo or not pinfo.get("patch"):
                     continue
-                ti = TaskInput(
+                ti = context_pack.TaskInput(
                     task_id=iid,
                     repo=task["repo"],
                     problem_statement=task["problem_statement"],
@@ -275,7 +284,9 @@ def _worker_pack(args: argparse.Namespace) -> None:
                     candidate_patch=pinfo["patch"],
                     candidate_workdir=None,
                 )
-                pack = build_context_pack(ti, "pre_plus_diff", tokenizer=tok, token_budget=20000)
+                pack = context_pack.build_context_pack(
+                    ti, "pre_plus_diff", tokenizer=tok, system_prompt=context_pack.SYSTEM_PROMPT_UNVERIFIED_PATCH
+                )
                 usr_c = pack.prompt_messages[1]["content"]
                 vis = _legacy_gold_visibility(gold_py, usr_c)
                 out_prompts.append({
@@ -373,9 +384,18 @@ def cmd_run(args: argparse.Namespace) -> None:
     split = json.loads((v4 / "train_dev_split_v4_2.json").read_text(encoding="utf-8"))
     dev_repos = {r.lower() for r in split["dev_repo_list"]}
     val_tasks = _load_jsonl(v3 / "val_tasks.jsonl")
-    test_tasks = _load_jsonl(v2 / "test_tasks.jsonl")
-    forbid_ids = {t["instance_id"] for t in val_tasks} | {t["instance_id"] for t in test_tasks}
-    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | {t["repo"].lower() for t in test_tasks}
+    test = json.loads((v2 / "locked_split_v2.json").read_text(encoding="utf-8"))["test_judge_80"]
+    forbid_ids = {t["instance_id"] for t in val_tasks} | set(test["ids"])
+    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | {repo.lower() for repo in test["repos"]}
+    core = _load_jsonl(v4 / "prompts_v4_2_unverified" / "train_core_paired_p0.jsonl")
+    v42_prompts_by_idx = {}
+    for prompt in core:
+        context_pack.validate_p0_prompt(prompt)
+        idx = int(prompt["prompt_idx"])
+        if (idx in v42_prompts_by_idx or prompt["split_partition"] != "train_core"
+                or prompt["instance_id"] in forbid_ids or prompt["repo"].lower() in forbid_repos):
+            raise ValueError(f"Duplicate or out-of-split P0 prompt {idx}")
+        v42_prompts_by_idx[idx] = prompt
 
     # Index verified v4.3 deployment-stripped patches
     ver_clean: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -393,10 +413,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         entry = {
             "source": p.get("source", "v43_public"),
             "model": p.get("model_name", ""),
-            "pair_group": "v43_public_real",
             "patch": p["patch"],
             "patch_sha256": sha,
         }
+        entry["pair_group"] = _source_key(entry)
         if v == "CLEAN":
             ver_clean[iid].append(entry)
         else:
@@ -430,7 +450,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             t_out["extra_clean_patches"] = cl[1:6]
             t_out["buggy_patch"] = bk[0]
             t_out["extra_buggy_patches"] = bk[1:6]
-            t_out["same_source"] = cl[0]["source"] == bk[0]["source"]
+            t_out["same_source"] = cl[0]["pair_group"] == bk[0]["pair_group"]
             t_out["v43_tier"] = "v43_paired"
             t_out["v4_origin"] = "v43_public_realpairs"
             tier_counts["v43_paired"] += 1
@@ -462,7 +482,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     for nt in new_core_tasks:
         assert nt["instance_id"] not in forbid_ids and nt["repo"].lower() not in forbid_repos
 
-    v43_tasks_path = v4 / "train_tasks_v4_3.jsonl"
+    out_dir = v4 / "prompts_v4_3_unverified"
+    v43_tasks_path = out_dir / "train_tasks_v4_3.jsonl"
     _write_jsonl(v43_tasks_path, v43_tasks)
     print(f"[BUILD v4.3] Wrote {len(v43_tasks)} tasks -> {v43_tasks_path} | tiers={dict(tier_counts)}", flush=True)
 
@@ -582,8 +603,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         pr["prompt_idx"] = 10000 + idx
         pr["gold_visibility_audit"] = _audit_prompt(tasks_by_id[pr["instance_id"]], pr)
 
-    out_dir = v4 / "prompts_v4_3"
-    out_dir.mkdir(parents=True, exist_ok=True)
     all_path = out_dir / "v43_all_new_p0_prompts.jsonl"
     _write_jsonl(all_path, all_new)
 
@@ -626,7 +645,6 @@ def cmd_run(args: argparse.Namespace) -> None:
     l45_rows = _load_jsonl(v4 / "l4_5" / "datasets" / "l4_5_self_distill.jsonl")
     already_unlocked_v42 = {r["instance_id"] for r in l45_rows if not r["candidate_is_clean"]}
     hard_v42 = json.loads((v4 / "l4_1" / "datasets" / "hard_0_of_8_broken_tasks.json").read_text(encoding="utf-8"))["all_hard_tasks"]
-    v42_prompts_by_idx = {int(r["prompt_idx"]): r for r in _load_jsonl(v4 / "prompts_v4_2" / "train_core_paired_p0.jsonl")}
 
     v42_rem_full: list[dict[str, Any]] = []
     v42_rem_other: list[dict[str, Any]] = []
@@ -635,6 +653,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         if iid in already_unlocked_v42:
             continue
         pr = v42_prompts_by_idx[int(h["prompt_idx"])]
+        if pr["instance_id"] != iid or pr["candidate_is_clean"]:
+            raise ValueError(f"Historical hard-task index no longer matches the broken prompt for {iid}")
         vis = _legacy_gold_visibility(_extract_gold_py_files(tasks_by_id[iid].get("gold_patch", "")), pr["user_content"])
         item = {"prompt_idx": int(h["prompt_idx"]), "instance_id": iid, "repo": h["repo"], "source_pool": "v42_0_of_8", "gold_visibility": vis}
         item["gold_visibility_audit"] = _audit_prompt(tasks_by_id[iid], pr)
@@ -710,7 +730,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("run")
-    p1.add_argument("--run-tag", default="v43_pack_p0")
+    p1.add_argument("--run-tag", default="v43_pack_p0_unverified")
     p1.add_argument("--n-shards", type=int, default=24)
     p1.add_argument("--flavor", default="cpu-upgrade")
     p1.add_argument("--timeout", default="45m")

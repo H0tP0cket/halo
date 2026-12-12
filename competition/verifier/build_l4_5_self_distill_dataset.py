@@ -5,7 +5,7 @@ Combines:
     that pass ALL strict filters:
       1. Zero split leak (Train-Core only; asserts 0 task/repo overlap with Train-Dev, Val, sealed Test).
       2. Zero `gold_leak_flagged` / `test_patch_leak_hits`.
-      3. Full certified-clean sibling robustness (`all_clean_siblings_pass == True`, no `regrade_error`).
+      3. Primary outcome reproduced, at least one clean pass, and no failed or unresolved clean replay.
       4. Hint-free coherence: rejects any completion whose reasoning or code mentions `"hint"`, `"behavioral"`,
          `"was told"`, `"instructed to"`, etc.
       5. Plain unhinted deployment `P0` prompt ONLY in `messages[1]` (privileged `hint` stored separately in `"hint"`).
@@ -26,6 +26,11 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .training_admission import add_admission_option, check_prompt, index_replays, locked_exclusions, replay_status
+else:
+    from training_admission import add_admission_option, check_prompt, index_replays, locked_exclusions, replay_status
 
 HINT_MENTION_RE = re.compile(
     r"\bhint\b|\bbehavioral\b|\bwas told\b|\binstructed to\b|\bgiven above\b|\babove note\b|\bfocus your test on\b",
@@ -68,7 +73,6 @@ def main() -> None:
     ap.add_argument("--train-core-prompts", type=Path, required=True)
     ap.add_argument("--train-dev-split", type=Path, required=True)
     ap.add_argument("--val-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v3/val_tasks.jsonl")
-    ap.add_argument("--test-tasks-jsonl", type=Path, default=Path.home() / ".halo_verifier_runs/splits_v2/test_tasks.jsonl")
     # Pilot harvest
     ap.add_argument("--pilot-hints", type=Path, required=True)
     ap.add_argument("--pilot-prompt-map", type=Path, required=True)
@@ -86,6 +90,7 @@ def main() -> None:
     ap.add_argument("--native-broken-anchor", type=int, default=0, help="Optional extra native broken tasks (0 = 100% hinted broken)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=42)
+    add_admission_option(ap)
     args = ap.parse_args()
 
     prompts_by_idx = {int(r["prompt_idx"]): r for r in _load_jsonl(args.train_core_prompts)}
@@ -96,9 +101,9 @@ def main() -> None:
     split_info = json.loads(args.train_dev_split.read_text(encoding="utf-8"))
     dev_repos = {r.lower() for r in split_info["dev_repo_list"]}
     val_tasks = _load_jsonl(args.val_tasks_jsonl)
-    test_tasks = _load_jsonl(args.test_tasks_jsonl)
-    forbid_ids = {t["instance_id"] for t in val_tasks} | {t["instance_id"] for t in test_tasks}
-    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | {t["repo"].lower() for t in test_tasks}
+    test_ids, test_repos = locked_exclusions(args)
+    forbid_ids = {t["instance_id"] for t in val_tasks} | test_ids
+    forbid_repos = dev_repos | {t["repo"].lower() for t in val_tasks} | test_repos
 
     stats: Counter[str] = Counter()
 
@@ -107,12 +112,7 @@ def main() -> None:
     ) -> dict[str, list[dict[str, Any]]]:
         hints_by_iid = {r["instance_id"]: str(r.get("true_hint") or "").strip() for r in _load_jsonl(hints_p) if r.get("ok")}
         pmap = {int(m["syn_prompt_idx"]): m for m in json.loads(pmap_p.read_text(encoding="utf-8"))}
-        g_stem = graded_p.stem
-        regrade_map: dict[tuple[int, int], dict[str, Any]] = {}
-        for rr in _load_jsonl(regrade_p):
-            if rr.get("src") and rr["src"] != g_stem:
-                continue
-            regrade_map[(int(rr["prompt_idx"]), int(rr["sample_idx"]))] = rr
+        regrade_map = index_replays(_load_jsonl(regrade_p), graded_p)
 
         by_iid: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in _load_jsonl(graded_p):
@@ -130,8 +130,10 @@ def main() -> None:
                 stats[f"{src_tag}_drop_gold_leak"] += 1
                 continue
             rr = regrade_map.get((pidx, sidx))
-            if not rr or rr.get("regrade_error") or not rr.get("all_clean_siblings_pass", False):
-                stats[f"{src_tag}_drop_sibling_veto"] += 1
+            check_prompt(r, prompts_by_iid_side[(r["instance_id"], False)])
+            status = replay_status(r, rr, legacy=args.legacy_admission)
+            if status != "verified":
+                stats[f"{src_tag}_{status}"] += 1
                 continue
             rc = str(r.get("reasoning_content") or "").strip()
             code = str(r.get("extracted_code") or "").strip()
@@ -165,7 +167,7 @@ def main() -> None:
             hinted_by_iid[iid].extend(lst)
 
     # Collect sibling-vetted native L4-1 Train-Core wins (both clean REPRO and broken CATCH)
-    nat_regrade = {(int(rr["prompt_idx"]), int(rr["sample_idx"])): rr for rr in _load_jsonl(args.native_regrade)}
+    nat_regrade = index_replays(_load_jsonl(args.native_regrade), args.native_graded)
     nat_clean_by_iid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     nat_broken_by_iid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     nat_all_toks: list[int] = []
@@ -177,7 +179,10 @@ def main() -> None:
         if r.get("tier") != want or r.get("gold_leak_flagged") or r.get("test_patch_leak_hits"):
             continue
         rr = nat_regrade.get((pidx, sidx))
-        if not rr or rr.get("regrade_error") or not rr.get("all_clean_siblings_pass", False):
+        check_prompt(r, prompts_by_iid_side[(r["instance_id"], is_c)])
+        status = replay_status(r, rr, legacy=args.legacy_admission)
+        if status != "verified":
+            stats[f"native_{status}"] += 1
             continue
         rc = str(r.get("reasoning_content") or "").strip()
         code = str(r.get("extracted_code") or "").strip()
@@ -215,6 +220,10 @@ def main() -> None:
             "instance_id": iid,
             "repo": pr["repo"],
             "prompt_idx": int(pr["prompt_idx"]),
+            **({} if args.legacy_admission else {
+                "candidate_patch_sha256": pr["candidate_patch_sha256"],
+                "pack_sha256": pr["pack_sha256"],
+            }),
             "candidate_is_clean": is_clean,
             "source_tag": entry["src_tag"],
             "output_tokens": entry["out_tok"],
@@ -298,6 +307,8 @@ def main() -> None:
     _write_jsonl(out_jsonl, all_rows)
 
     summary = {
+        "admission": "legacy" if args.legacy_admission else "verified",
+        "dataset_sha256": hashlib.sha256(out_jsonl.read_bytes()).hexdigest(),
         "saved_to": str(out_jsonl),
         "total_rows": len(all_rows),
         "broken_rows": len(broken_rows),

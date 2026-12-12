@@ -38,8 +38,6 @@ if modal.is_local():
 
 vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 
-_HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
-_HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
 PROMPT_DATE = "2026-12-08"
 _DATE_LINE_RE = re.compile(r"Current date: \d{4}-\d{2}-\d{2}\n")
 _SYSTEM_MESSAGE_END = "<|end|>"
@@ -112,25 +110,10 @@ def run_rollout_shard(
             reasoning_effort="medium",
         )
         sm, end, rest = text.partition(_SYSTEM_MESSAGE_END)
+        if not end or len(_DATE_LINE_RE.findall(sm)) != 1:
+            raise ValueError("Rendered system message missing single 'Current date:' line.")
         sm = _DATE_LINE_RE.sub(f"Current date: {PROMPT_DATE}\n", sm).replace(_TOOL_CHANNEL_LINE, "")
         return tok.encode(sm + end + rest, add_special_tokens=False)
-
-    def parse_harmony(raw_text: str, hit_max: bool) -> dict[str, Any]:
-        cut = raw_text
-        for marker in ("<|return|>", "<|endoftext|>", "<|call|>"):
-            if marker in cut:
-                cut = cut.split(marker, 1)[0]
-        an = _HARMONY_ANALYSIS_RE.findall(cut)
-        fn = _HARMONY_FINAL_RE.findall(cut)
-        a_txt = an[-1].strip() if an else ""
-        f_txt = fn[-1].strip() if fn else ""
-        if not f_txt and "<|channel|>" not in cut:
-            f_txt = cut.strip()
-        if hit_max:
-            return {"analysis_text": a_txt, "final_text": f_txt, "is_abstain": False, "is_truncated": True}
-        if f_txt.strip() == "PASS":
-            return {"analysis_text": a_txt, "final_text": "PASS", "is_abstain": True, "is_truncated": False}
-        return {"analysis_text": a_txt, "final_text": f_txt, "is_abstain": False, "is_truncated": False}
 
     # Pre-tokenize unique prompts on this shard once (huge speed + prefix-cache benefit when grouping by prompt!)
     pids_by_pidx: dict[int, list[int]] = {}
@@ -232,14 +215,6 @@ def run_rollout_shard(
             if thinking_token_budget > 0:
                 body["thinking_token_budget"] = thinking_token_budget
             resp = post_comp(body)
-            ch = resp["choices"][0]
-            usage = resp.get("usage") or {}
-            raw_text = ch.get("text") or ""
-            out_tok = int(usage.get("completion_tokens") or 0)
-            in_tok = int(usage.get("prompt_tokens") or len(pids))
-            fr = str(ch.get("finish_reason") or "")
-            hit_max = (fr == "length") or (out_tok >= max_new_tokens)
-            parsed = parse_harmony(raw_text, hit_max)
             return {
                 **capture_completion(body, resp),
                 "prompt_idx": p_idx,
@@ -253,16 +228,6 @@ def run_rollout_shard(
                 "pack_sha256": str(pr.get("pack_sha256", "")),
                 "model": model_id,
                 "ok": True,
-                "content": parsed["final_text"],
-                "reasoning_content": parsed["analysis_text"],
-                "output_tokens": out_tok,
-                "input_tokens": in_tok,
-                "finish_reason": fr,
-                "hit_max_tokens": hit_max,
-                "is_truncated": bool(parsed["is_truncated"]),
-                "truncated_length": hit_max,
-                "is_abstain": bool(parsed["is_abstain"]),
-                "has_call_token": "<|call|>" in raw_text,
             }
 
         t_gen = time.monotonic()

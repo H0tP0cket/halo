@@ -26,6 +26,7 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -176,6 +177,54 @@ def _resolve_init_model(init_model: str, init_adapter: str, run_tag: str) -> tup
     return merged_dir, parent_chain
 
 
+def _prepare_splits(args, data_path: Path, mode: str):
+    rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if args.legacy_reproduction:
+        if any("rollout_refs" in row or isinstance(row.get("prompt"), dict) for row in rows):
+            raise ValueError("Legacy reproduction only accepts historical text groups")
+        return _repo_disjoint_split(rows, eval_frac=args.eval_frac, seed=args.seed)
+
+    if __package__:
+        from .fixed_split import apply_manifest, load_manifest
+    else:
+        from fixed_split import apply_manifest, load_manifest
+
+    manifest = load_manifest(args.split_manifest)
+    if mode == "grpo":
+        for row in rows:
+            refs = row.get("rollout_refs") or []
+            if not refs or not (len(refs) == len(row["completions"]) == len(row["rewards"])) or any(
+                not digest for _, digest in refs
+            ):
+                raise ValueError("Expected verified sampled references aligned with rewards")
+            for record, limit in [(row["prompt"], args.max_prompt_length)] + [
+                (c, args.max_completion_length) for c in row["completions"]
+            ]:
+                if not isinstance(record, dict) or set(record) != {"sampled_token_ids"}:
+                    raise ValueError("Run sampled_groups.py on captured GRPO rollouts before training")
+                ids = record["sampled_token_ids"]
+                if not ids or (limit and limit > 0 and len(ids) > limit) or any(type(i) is not int or i < 0 for i in ids):
+                    raise ValueError("Empty, invalid or oversized sampled token sequence")
+    else:
+        if not args.admission_summary:
+            raise ValueError("Provide --admission-summary from the verified self-distillation build")
+        meta = json.loads(Path(args.admission_summary).read_text())
+        if meta.get("admission") != "verified" or meta.get("dataset_sha256") != hashlib.sha256(data_path.read_bytes()).hexdigest():
+            raise ValueError("Self-distillation summary does not verify this dataset")
+    return apply_manifest(rows, manifest, seed=args.seed)
+
+
+def _sampled_bootstrap(job_dir: Path, workspace: Path) -> str:
+    """Use the uploaded reader in an isolated copy of the image package."""
+    root = Path(tempfile.mkdtemp(prefix="halo-sampled-"))
+    shutil.copytree(workspace / "halo", root / "halo", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(job_dir / "prompt_completion.py", root / "halo/data/pipeline/prompt_completion.py")
+    return (
+        f"sys.path.insert(0, {str(root)!r}); "
+        "from halo.data.pipeline.prompt_completion import _sampled_ids; "
+    )
+
+
 def _training_inputs(args: argparse.Namespace, parent_chain: list[str]) -> dict[str, Any]:
     """Record the ordered adapter inputs and split recipe before training starts."""
 
@@ -195,7 +244,8 @@ def _training_inputs(args: argparse.Namespace, parent_chain: list[str]) -> dict[
             for parent in parent_chain
         ],
         "seed": args.seed,
-        "eval_frac": args.eval_frac,
+        "eval_frac": None if getattr(args, "split_manifest", None) else args.eval_frac,
+        "split_manifest_sha256": sha256(Path(args.split_manifest)) if getattr(args, "split_manifest", None) else None,
         "dataset_sha256": sha256(job_dir / "dataset.jsonl"),
         "template_sha256": sha256(job_dir / "gpt-oss-harmony-verifier.jinja"),
     }
@@ -208,8 +258,7 @@ def _run_incontainer_grpo(args: argparse.Namespace) -> None:
     job_dir = Path(args.job_dir)
     data_path = job_dir / "dataset.jsonl"
     tpl_path = job_dir / "gpt-oss-harmony-verifier.jinja"
-    raw_rows = [json.loads(ln) for ln in data_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    train_rows, eval_rows = _repo_disjoint_split(raw_rows, eval_frac=args.eval_frac, seed=args.seed)
+    train_rows, eval_rows = _prepare_splits(args, data_path, "grpo")
     eff_init_model, parent_chain = _resolve_init_model(args.init_model, args.init_adapter, args.run_tag)
     training_inputs = _training_inputs(args, parent_chain)
 
@@ -246,6 +295,7 @@ dataset:
 chat_template: {tpl_path}
 force_chat_template: true
 
+{"" if args.legacy_reproduction else "generate_eval_examples: false"}
 advantage_method: {args.advantage_method}
 loss_type: {args.loss_type}
 policy_gradient_formulation: {args.pg_formulation}
@@ -284,13 +334,20 @@ seed: {args.seed}
 
     t_tr0 = time.monotonic()
     log_path = job_dir / "train.log"
+    entry = "/workspace/scripts/training/grpo/offline.py"
+    overlay = ""
+    if not args.legacy_reproduction:
+        entry = str(job_dir / "offline.py")
+        overlay = _sampled_bootstrap(job_dir, Path("/workspace"))
+        for name in ("prompt_completion.py", "offline.py"):
+            training_inputs[name + "_sha256"] = hashlib.sha256((job_dir / name).read_bytes()).hexdigest()
     bootstrap_code = (
         "import sys, runpy, torch._dynamo as _d; "
         "_d.config.cache_size_limit = 256; "
         "_d.config.recompile_limit = 256; "
         "_d.config.accumulated_recompile_limit = 1024; "
-        "sys.argv = ['/workspace/scripts/training/grpo/offline.py', '/tmp/run_grpo.yaml']; "
-        "runpy.run_path('/workspace/scripts/training/grpo/offline.py', run_name='__main__')"
+        f"{overlay}sys.argv = [{entry!r}, '/tmp/run_grpo.yaml']; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
     )
     with log_path.open("w", encoding="utf-8") as lf:
         proc = subprocess.Popen(
@@ -371,8 +428,7 @@ def _run_incontainer_self_distill(args: argparse.Namespace) -> None:
     job_dir = Path(args.job_dir)
     data_path = job_dir / "dataset.jsonl"
     tpl_path = job_dir / "gpt-oss-harmony-verifier.jinja"
-    raw_rows = [json.loads(ln) for ln in data_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    train_rows, eval_rows = _repo_disjoint_split(raw_rows, eval_frac=args.eval_frac, seed=args.seed)
+    train_rows, eval_rows = _prepare_splits(args, data_path, "self-distill")
     eff_init_model, parent_chain = _resolve_init_model(args.init_model, args.init_adapter, args.run_tag)
     training_inputs = _training_inputs(args, parent_chain)
 
@@ -600,10 +656,26 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
         raise FileNotFoundError(dataset_path)
 
     remote_prefix = f"jobs/{args.run_tag}"
+    _prepare_splits(args, dataset_path, mode)
+    extra_files = {}
+    split_flags = ["--legacy-reproduction"]
+    if not args.legacy_reproduction:
+        extra_files["split.json"] = args.split_manifest
+        extra_files["fixed_split.py"] = script_path.with_name("fixed_split.py")
+        split_flags = ["--split-manifest", f"/vol/{remote_prefix}/split.json"]
+        if mode == "grpo":
+            root = script_path.parents[2]
+            extra_files["offline.py"] = root / "scripts/training/grpo/offline.py"
+            extra_files["prompt_completion.py"] = root / "halo/data/pipeline/prompt_completion.py"
+        else:
+            extra_files["admission.json"] = args.admission_summary
+            split_flags.extend(["--admission-summary", f"/vol/{remote_prefix}/admission.json"])
+    extras = [(str(path), f"{remote_prefix}/{name}") for name, path in extra_files.items()]
     print(f"[BUCKET SYNC] Uploading dataset + runner + template -> hf://buckets/{BUCKET_ID}/{remote_prefix}/", flush=True)
     api.batch_bucket_files(
         bucket_id=BUCKET_ID,
         add=[
+            *extras,
             (str(dataset_path), f"{remote_prefix}/dataset.jsonl"),
             (str(tpl_path), f"{remote_prefix}/gpt-oss-harmony-verifier.jinja"),
             (str(script_path), f"{remote_prefix}/hf_train_halo.py"),
@@ -615,6 +687,7 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
         "python3",
         f"/vol/{remote_prefix}/hf_train_halo.py",
         f"_incontainer-{mode}",
+        *split_flags,
         "--job-dir", f"/vol/{remote_prefix}",
         "--run-tag", args.run_tag,
         "--init-model", args.init_model,
@@ -710,6 +783,9 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
 
 
 def _add_common_args(p: argparse.ArgumentParser) -> None:
+    split = p.add_mutually_exclusive_group(required=True)
+    split.add_argument("--split-manifest", type=Path, help="Frozen repository assignments for the full lineage")
+    split.add_argument("--legacy-reproduction", action="store_true", help="Recreate historical splits and text training")
     p.add_argument("--run-tag", required=True)
     p.add_argument("--init-model", default="unsloth/gpt-oss-20b-BF16")
     p.add_argument("--init-adapter", default="", help="Optional /vol/adapters/... parent PEFT adapter to merge before training")
@@ -737,6 +813,7 @@ def _add_grpo_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_sd_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--admission-summary", type=Path)
     p.add_argument("--sdpg-beta-base", type=float, default=0.5)
     p.add_argument("--reference-kl-coef", type=float, default=0.05)
     p.add_argument("--sdpg-loss", default="reverse_kl")
