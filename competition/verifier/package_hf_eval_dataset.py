@@ -53,9 +53,10 @@ pretty_name: Halo ft-gpt-oss Offline PR Verification Test Benchmark (v2, n=80)
 
 # Halo `ft-gpt-oss` Offline PR Verification Test Benchmark (v2)
 
-80 OSI-licensed, zero-install, repo-disjoint Python GitHub PR verification tasks (`75` unique repositories,
-`100%` same-source buggy/clean agent pairs, including `31` strict Post-June-2024 temporal tasks and `8` Spring-2026
-tasks) packaged with stripped offline base-commit `.tar.gz` repository snapshots (`snapshot_tar_gz`) for
+This White Circle Halo Competition dataset contains 80 OSI-licensed, zero-install Python GitHub PR verification
+tasks from 75 repositories held out from training. In {same_source} of 80 tasks, the buggy and clean agent
+patches come from the same source. The 31 post-June-2024 tasks include 8 from spring 2026.
+Each task includes a stripped offline base-commit `.tar.gz` repository snapshot (`snapshot_tar_gz`) for
 zero-network, zero-cloning, deterministic `pytest` evaluation inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`.
 
 ## Configs
@@ -85,6 +86,10 @@ JSON_TASK_FIELDS = (
     "extra_clean_patches",
     "pinned_wheels",
 )
+
+
+def _dataset_readme(tasks: list[dict[str, Any]]) -> str:
+    return DATASET_README.format(same_source=sum(t["same_source"] for t in tasks))
 
 
 def build_and_verify_dataset(splits_dir: Path, out_dir: Path) -> dict[str, Any]:
@@ -162,7 +167,7 @@ def build_and_verify_dataset(splits_dir: Path, out_dir: Path) -> dict[str, Any]:
     p_parquet = prompts_dir / "test-00000-of-00001.parquet"
     pq.write_table(p_tbl, p_parquet, compression="zstd")
 
-    (out_dir / "README.md").write_text(DATASET_README, encoding="utf-8")
+    (out_dir / "README.md").write_text(_dataset_readme(tasks_raw), encoding="utf-8")
 
     # Round-trip verification through exact `eval_submission.load_eval_bundle(hf_dataset=...)`
     rt_results: dict[str, Any] = {}

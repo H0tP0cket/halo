@@ -18,6 +18,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -175,6 +176,31 @@ def _resolve_init_model(init_model: str, init_adapter: str, run_tag: str) -> tup
     return merged_dir, parent_chain
 
 
+def _training_inputs(args: argparse.Namespace, parent_chain: list[str]) -> dict[str, Any]:
+    """Record the ordered adapter inputs and split recipe before training starts."""
+
+    def sha256(path: Path) -> str:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    job_dir = Path(args.job_dir)
+    return {
+        "init_adapter": args.init_adapter,
+        "parent_adapter_chain": [
+            {
+                "path": parent,
+                "config_sha256": sha256(Path(parent) / "adapter_config.json"),
+                "weights_sha256": sha256(Path(parent) / "adapter_model.safetensors"),
+            }
+            for parent in parent_chain
+        ],
+        "seed": args.seed,
+        "eval_frac": args.eval_frac,
+        "dataset_sha256": sha256(job_dir / "dataset.jsonl"),
+        "template_sha256": sha256(job_dir / "gpt-oss-harmony-verifier.jinja"),
+    }
+
+
 def _run_incontainer_grpo(args: argparse.Namespace) -> None:
     from datasets import Dataset, DatasetDict
 
@@ -185,6 +211,7 @@ def _run_incontainer_grpo(args: argparse.Namespace) -> None:
     raw_rows = [json.loads(ln) for ln in data_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     train_rows, eval_rows = _repo_disjoint_split(raw_rows, eval_frac=args.eval_frac, seed=args.seed)
     eff_init_model, parent_chain = _resolve_init_model(args.init_model, args.init_adapter, args.run_tag)
+    training_inputs = _training_inputs(args, parent_chain)
 
     # Keep only columns Halo offline GRPO expects to avoid mixed-type arrow schema surprises
     keep_cols = ("prompt", "completions", "rewards")
@@ -309,6 +336,7 @@ seed: {args.seed}
 
     summary = {
         "mode": "grpo",
+        **training_inputs,
         "run_tag": args.run_tag,
         "init_model": args.init_model,
         "hub_repo_id": args.hub_repo_id,
@@ -346,6 +374,7 @@ def _run_incontainer_self_distill(args: argparse.Namespace) -> None:
     raw_rows = [json.loads(ln) for ln in data_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     train_rows, eval_rows = _repo_disjoint_split(raw_rows, eval_frac=args.eval_frac, seed=args.seed)
     eff_init_model, parent_chain = _resolve_init_model(args.init_model, args.init_adapter, args.run_tag)
+    training_inputs = _training_inputs(args, parent_chain)
 
     # Pre-flight verify SelfDistillTextCollator supervises BOTH analysis + final + <|return|> identically on student & teacher
     tok = AutoTokenizer.from_pretrained(eff_init_model)
@@ -538,6 +567,7 @@ seed: {args.seed}
 
     summary = {
         "mode": "self_distill",
+        **training_inputs,
         "run_tag": args.run_tag,
         "init_model": args.init_model,
         "sdpg_beta_base": args.sdpg_beta_base,
