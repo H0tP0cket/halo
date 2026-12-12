@@ -12,7 +12,7 @@ _PATCH_ENTRY_FIELDS = ("source", "model", "pair_group", "patch", "patch_sha256")
 
 def held_patches(task: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
     """Return (kind, patch entry, is_primary) for every agent patch of the task: primaries first, good before broken."""
-    held = [(kind, task[_PRIMARY_FIELD[kind]], True) for kind in PATCH_KINDS]
+    held = [(kind, task[_PRIMARY_FIELD[kind]], True) for kind in PATCH_KINDS if task.get(_PRIMARY_FIELD[kind])]
     for kind in ("buggy", "clean"):
         held += [(kind, entry, False) for entry in task.get(_EXTRA_FIELD[kind]) or []]
     return held

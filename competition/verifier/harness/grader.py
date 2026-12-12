@@ -87,6 +87,28 @@ class RunResult:
     traceback_excerpt: str = ""
 
 
+def format_error_summary(res: RunResult | None, max_chars: int = 450) -> str:
+    """Return concise human-readable pytest failure/error excerpt (non-breaking diagnostic field)."""
+    if res is None or res.outcome == Outcome.PASS:
+        return ""
+    raw = str(res.traceback_excerpt or "").strip()
+    exc = str(res.exc_type or "").strip()
+    if raw:
+        # Normalize ephemeral sandbox temp paths for readability
+        cleaned = re.sub(r"/tmp/halo_exec_sandboxes/[^/\s]+/work/", "", raw)
+        lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+        e_lines = [ln.strip() for ln in lines if ln.lstrip().startswith("E   ") or "Error:" in ln or "Exception:" in ln]
+        if e_lines:
+            body = " | ".join(e_lines[-5:])
+        else:
+            body = " | ".join(lines[-6:])
+        prefix = f"{exc}: " if (exc and not body.startswith(exc)) else ""
+        return (prefix + body)[:max_chars]
+    if exc:
+        return f"{exc} ({res.reason})"[:max_chars]
+    return str(res.reason or "")[:max_chars]
+
+
 @dataclass
 class GradeResult:
     task_id: str

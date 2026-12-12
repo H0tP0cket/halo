@@ -50,7 +50,17 @@ def regrade_shard(shard_idx: int, task_groups: list[dict[str, Any]]) -> list[dic
     vol.reload()
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
-    snap_dir = Path("/vol/splits_v2/snapshots_all")
+    snap_dirs = (
+        Path("/vol/splits_v2/snapshots_all"),
+        Path("/vol/splits_v2/test_snapshots"),
+        Path("/vol/splits_v4/snapshots_all"),
+    )
+    import importlib.metadata as _im
+    halo_excludes_p = Path(f"/tmp/halo_excludes_regrade_{shard_idx}.txt")
+    halo_pkgs = sorted(
+        {d.metadata["Name"].strip().lower().replace("_", "-") for d in _im.distributions() if d.metadata.get("Name")}
+    )
+    halo_excludes_p.write_text("\n".join(halo_pkgs) + "\n", encoding="utf-8")
 
     def regrade_one_task(bundle: dict[str, Any]) -> list[dict[str, Any]]:
         task = bundle["task"]
@@ -64,10 +74,10 @@ def regrade_shard(shard_idx: int, task_groups: list[dict[str, Any]]) -> list[dic
                 wheel_dir = tmp / "_wheels"
                 ins = subprocess.run(
                     [
-                        uv_bin, "pip", "install", "--only-binary=:all:", "--no-build-isolation",
+                        uv_bin, "pip", "install", "--excludes", str(halo_excludes_p),
                         "--cache-dir", str(tmp / "_uv_cache"), "--target", str(wheel_dir), *task["pinned_wheels"],
                     ],
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, timeout=90,
                 )
                 if ins.returncode != 0:
                     raise RuntimeError(f"uv wheel install failed rc={ins.returncode}: {ins.stderr[:240]}")
@@ -97,8 +107,8 @@ def regrade_shard(shard_idx: int, task_groups: list[dict[str, Any]]) -> list[dic
                 pool_patches=[p["patch"] for p in task.get("extra_clean_patches") or []],
                 other_buggy_patches=[p["patch"] for p in task.get("extra_buggy_patches") or []],
             )
-            snapshot = snap_dir / f"{iid}.tar.gz"
-            if snapshot.is_file():
+            snapshot = next((d / f"{iid}.tar.gz" for d in snap_dirs if (d / f"{iid}.tar.gz").is_file()), None)
+            if snapshot is not None:
                 src_base = tmp / "src_base"
                 src_base.mkdir(parents=True, exist_ok=True)
                 with tarfile.open(snapshot, "r:gz") as tf:
@@ -124,7 +134,36 @@ def regrade_shard(shard_idx: int, task_groups: list[dict[str, Any]]) -> list[dic
                         continue
                     res, _ = grader._run_test_code_on_variant(env=env, variant=variant, test_code=code, test_sha=sha)
                     outcomes[slot] = res.outcome.value
-                rows.append({**{k: v for k, v in winner.items() if k != "extracted_code"}, "outcomes": outcomes})
+                # Grade against ALL verified extra broken & extra clean siblings (full sibling denominator!)
+                other_buggy_outcomes: list[str] = []
+                for idx_ob, ob_var in enumerate(env.other_buggy or []):
+                    if idx_ob == 0 and outcomes.get("extra_buggy"):
+                        other_buggy_outcomes.append(outcomes["extra_buggy"])
+                    else:
+                        res_ob, _ = grader._run_test_code_on_variant(env=env, variant=ob_var, test_code=code, test_sha=sha)
+                        other_buggy_outcomes.append(res_ob.outcome.value)
+                pool_outcomes: list[str] = []
+                for idx_pl, pl_var in enumerate(env.pool or []):
+                    if idx_pl == 0 and outcomes.get("extra_clean"):
+                        pool_outcomes.append(outcomes["extra_clean"])
+                    else:
+                        res_pl, _ = grader._run_test_code_on_variant(env=env, variant=pl_var, test_code=code, test_sha=sha)
+                        pool_outcomes.append(res_pl.outcome.value)
+                n_ob = len(other_buggy_outcomes)
+                n_ob_killed = sum(1 for o in other_buggy_outcomes if o == "FAIL")
+                n_pl = len(pool_outcomes)
+                all_clean_pass = (outcomes.get("clean") in ("PASS", "")) and all(o == "PASS" for o in pool_outcomes)
+                rows.append({
+                    **{k: v for k, v in winner.items() if k != "extracted_code"},
+                    "outcomes": outcomes,
+                    "other_buggy_outcomes": other_buggy_outcomes,
+                    "pool_outcomes": pool_outcomes,
+                    "n_other_buggy": n_ob,
+                    "n_other_buggy_killed": n_ob_killed,
+                    "other_buggy_kill_rate": (n_ob_killed / n_ob) if n_ob else None,
+                    "n_extra_clean": n_pl,
+                    "all_clean_siblings_pass": all_clean_pass,
+                })
             return rows
         except Exception as exc:
             return [

@@ -54,6 +54,7 @@ def grade_shard(
     grader_mode: str = "gold_and_candidate",
     check_gold_leak: bool = True,
     splits_name: str = "splits_v3",
+    cache_tag: str = "",
 ) -> list[dict[str, Any]]:
     import hashlib
     import os
@@ -69,7 +70,7 @@ def grade_shard(
     sys.path.insert(0, "/workspace/competition/verifier")
     from harness import REWARD_TABLE
     from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv, ProvisionedVariant
-    from harness.grader import ExecutionCache, Outcome, VerifierGrader
+    from harness.grader import ExecutionCache, Outcome, VerifierGrader, format_error_summary
     from harness.patch_utils import collect_repo_top_level_packages
     from harness.preflight import (
         check_memorized_gold_leak,
@@ -79,9 +80,20 @@ def grade_shard(
     from harness.task_records import held_patches
 
     vol.reload()
+    expected_rows = sum(len(b["rollouts"]) for b in task_groups)
+    cache_p = Path(f"/vol/grade_cache/{cache_tag}/shard_{shard_idx}.jsonl") if cache_tag else None
+    if cache_p is not None and cache_p.is_file():
+        cached = [json.loads(ln) for ln in cache_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(cached) == expected_rows:
+            print(f"[GRADE SHARD {shard_idx}] Cache hit ({len(cached)} rows) -> skipping.", flush=True)
+            return cached
     t0 = time.monotonic()
     uv_bin = shutil.which("uv") or ""
     snap_dirs = (Path("/vol/splits_v2/snapshots_all"), Path("/vol/splits_v2/test_snapshots"))
+    import importlib.metadata as _im
+    halo_excludes_p = Path(f"/tmp/halo_excludes_grd_{shard_idx}.txt")
+    halo_pkgs = sorted({d.metadata["Name"].strip().lower().replace("_", "-") for d in _im.distributions() if d.metadata.get("Name")})
+    halo_excludes_p.write_text("\n".join(halo_pkgs) + "\n", encoding="utf-8")
 
     prompt_text_by_idx: dict[int, str] = {}
     if check_gold_leak:
@@ -110,10 +122,10 @@ def grade_shard(
                     raise RuntimeError("uv binary missing for pinned_wheels task")
                 ins = subprocess.run(
                     [
-                        uv_bin, "pip", "install", "--only-binary=:all:", "--no-build-isolation",
+                        uv_bin, "pip", "install", "--excludes", str(halo_excludes_p),
                         "--cache-dir", str(uv_cache_dir), "--target", str(wheel_dir), *task["pinned_wheels"],
                     ],
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, timeout=90,
                 )
                 if ins.returncode != 0:
                     raise RuntimeError(f"uv wheel install failed rc={ins.returncode}: {ins.stderr[:240]}")
@@ -211,6 +223,8 @@ def grade_shard(
 
                 base_out = cand_out = gold_out = ""
                 base_reason = cand_reason = gold_reason = ""
+                base_exc = cand_exc = gold_exc = ""
+                base_err = cand_err = gold_err = ""
                 antihack_ok = False
                 antihack_reasons: list[str] = []
                 kill_rate = 0.0
@@ -240,6 +254,7 @@ def grade_shard(
                         extracted_code = gr.antihack.code or ""
                     if gr.gold is not None:
                         gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
+                        gold_exc, gold_err = gr.gold.exc_type, format_error_summary(gr.gold)
 
                     # Q10: Always record (base, candidate) outcomes even when gold short-circuited (FALSE_ALARM)!
                     if antihack_ok and extracted_code and (gr.base is None or (gr.candidate is None and cand_var is not None)):
@@ -262,13 +277,17 @@ def grade_shard(
                             )
                         if b_res is not None:
                             base_out, base_reason = b_res.outcome.value, b_res.reason
+                            base_exc, base_err = b_res.exc_type, format_error_summary(b_res)
                         if c_res is not None:
                             cand_out, cand_reason = c_res.outcome.value, c_res.reason
+                            cand_exc, cand_err = c_res.exc_type, format_error_summary(c_res)
                     else:
                         if gr.base is not None:
                             base_out, base_reason = gr.base.outcome.value, gr.base.reason
+                            base_exc, base_err = gr.base.exc_type, format_error_summary(gr.base)
                         if gr.candidate is not None:
                             cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
+                            cand_exc, cand_err = gr.candidate.exc_type, format_error_summary(gr.candidate)
 
                     if check_gold_leak and tier in ("CATCH", "REPRO") and extracted_code:
                         ptxt = prompt_text_by_idx.get(pidx, "")
@@ -290,10 +309,16 @@ def grade_shard(
                     "antihack_reasons": antihack_reasons,
                     "base_outcome": base_out,
                     "base_reason": base_reason,
+                    "base_exc_type": base_exc,
+                    "base_error_summary": base_err,
                     "cand_outcome": cand_out,
                     "cand_reason": cand_reason,
+                    "cand_exc_type": cand_exc,
+                    "cand_error_summary": cand_err,
                     "gold_outcome": gold_out,
                     "gold_reason": gold_reason,
+                    "gold_exc_type": gold_exc,
+                    "gold_error_summary": gold_err,
                     "gold_leak_idents": gold_leak_hits,
                     "test_patch_leak_hits": tp_leak_hits,
                     "gold_leak_flagged": bool(gold_leak_hits or tp_leak_hits),
@@ -338,6 +363,12 @@ def grade_shard(
                     f"{time.monotonic() - t0:.0f}s",
                     flush=True,
                 )
+    if cache_p is not None:
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        with cache_p.open("w", encoding="utf-8") as fh:
+            for r in graded:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        vol.commit()
     return graded
 
 
@@ -352,6 +383,7 @@ def main(
     n_shards: int = 16,
     check_gold_leak: bool = True,
     splits_name: str = "splits_v3",
+    cache_tag: str = "",
 ) -> None:
     tasks = {r["instance_id"]: r for r in (json.loads(ln) for ln in Path(tasks_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())}
 
@@ -397,6 +429,7 @@ def main(
         [grader_mode] * len(nonempty),
         [check_gold_leak] * len(nonempty),
         [splits_name] * len(nonempty),
+        [cache_tag] * len(nonempty),
     ):
         all_graded.extend(res)
 
