@@ -45,13 +45,136 @@ if str(_THIS_DIR) not in sys.path:
 
 from harness import REWARD_TABLE  # noqa: E402
 from harness.env_provisioner import EnvProvisioner, ProvisionedTaskEnv  # noqa: E402
-from harness.grader import ExecutionCache, GradeResult, Outcome, VerifierGrader  # noqa: E402
+from harness.grader import ExecutionCache, GradeResult, Outcome, VerifierGrader, format_error_summary  # noqa: E402
 from harness.harmony_prompt import VERIFIER_HARMONY_TEMPLATE_PATH, render_verifier_prompt  # noqa: E402
 from harness.patch_utils import collect_repo_top_level_packages  # noqa: E402
 
 HARMONY_TEMPLATE_PATH = VERIFIER_HARMONY_TEMPLATE_PATH
 _HARMONY_ANALYSIS_RE = re.compile(r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)", re.S)
 _HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|<\|call\|>|$)", re.S)
+
+# Exact Harmony thinking-budget markers matching `docker/vllm/plugins/gpt_oss_reasoning_parser.py`
+# and `docker/vllm/patches/vllm_thinking_budget_completion_patch.py`.
+HARMONY_REASONING_START_STR = "analysis<|message|>"
+HARMONY_NATURAL_END_STR = "<|channel|>"
+HARMONY_FORCED_END_STR = "<|end|><|start|>assistant<|channel|>final<|message|>"
+
+
+def _harmony_inner_end_length(forced_ids: list[int], natural_end_ids: list[int]) -> int:
+    """Length of shortest forced prefix ending in the natural end marker, short of the full sequence.
+
+    Matches `vllm_thinking_budget_completion_patch.inner_end_length`: for Harmony's
+    `<|end|><|start|>assistant<|channel|>final<|message|>` with natural end `<|channel|>`,
+    this returns the prefix length through `<|channel|>` (4) so forcing continues through
+    `final<|message|>` instead of stopping at `<|channel|>`.
+    """
+    width = len(natural_end_ids)
+    if width <= 0:
+        return 0
+    for length in range(width, len(forced_ids)):
+        if forced_ids[length - width : length] == natural_end_ids:
+            return length
+    return 0
+
+
+class HarmonyThinkingBudgetController:
+    """Per-slot Harmony thinking-token budget enforcer mirroring `vllm_thinking_budget_completion_patch.py`.
+
+    Counts generated reasoning tokens while inside the `analysis` channel (after `analysis<|message|>`
+    and before any subsequent `<|channel|>`). Once a slot reaches `budget` analysis tokens without
+    leaving analysis, it forces the exact Harmony close-analysis / open-final sequence
+    (`<|end|><|start|>assistant<|channel|>final<|message|>`) one token per step, anchoring across the
+    inner `<|channel|>` marker so the transition always completes into `final<|message|>` and is
+    injected at most once per row.
+    """
+
+    def __init__(
+        self,
+        *,
+        budget: int,
+        num_slots: int,
+        start_ids: list[int],
+        natural_end_ids: list[int],
+        forced_end_ids: list[int],
+    ) -> None:
+        if budget < 0:
+            raise ValueError(f"thinking_token_budget must be >= 0, got {budget}")
+        if not start_ids or not natural_end_ids or not forced_end_ids:
+            raise ValueError("Harmony thinking-budget marker token IDs must all be non-empty")
+        self.budget = int(budget)
+        self.start_ids = list(start_ids)
+        self.natural_end_ids = list(natural_end_ids)
+        self.forced_end_ids = list(forced_end_ids)
+        self.inner_end_len = _harmony_inner_end_length(self.forced_end_ids, self.natural_end_ids)
+        self.last_start_end = [-1] * num_slots
+        self.last_natural_end = [-1] * num_slots
+        self.inner_end_pos = [-1] * num_slots
+        self.forced_thinking_cap = [False] * num_slots
+        self.forced_complete = [False] * num_slots
+
+    @classmethod
+    def from_tokenizer(cls, tok: Any, *, budget: int, num_slots: int) -> "HarmonyThinkingBudgetController":
+        start_ids = list(tok.encode(HARMONY_REASONING_START_STR, add_special_tokens=False))
+        natural_end_ids = list(tok.encode(HARMONY_NATURAL_END_STR, add_special_tokens=False))
+        forced_end_ids = list(tok.encode(HARMONY_FORCED_END_STR, add_special_tokens=False))
+        return cls(
+            budget=budget,
+            num_slots=num_slots,
+            start_ids=start_ids,
+            natural_end_ids=natural_end_ids,
+            forced_end_ids=forced_end_ids,
+        )
+
+    def next_forced_token(self, slot: int, generated: list[int]) -> int | None:
+        """Return forced token ID to emit next for `slot` (before appending), or `None` to keep sampled token."""
+        if self.forced_complete[slot]:
+            return None
+
+        eff_len = len(generated)
+        anchor = self.inner_end_pos[slot]
+        if self.inner_end_len > 0 and anchor >= 0:
+            for length in range(self.inner_end_len, len(self.forced_end_ids)):
+                if (
+                    eff_len >= length
+                    and anchor == eff_len - length + self.inner_end_len - 1
+                    and generated[eff_len - length : eff_len] == self.forced_end_ids[:length]
+                ):
+                    self.forced_thinking_cap[slot] = True
+                    if length == len(self.forced_end_ids) - 1:
+                        self.forced_complete[slot] = True
+                    return self.forced_end_ids[length]
+            self.forced_complete[slot] = True
+            return None
+
+        start_end = self.last_start_end[slot]
+        end_end = self.last_natural_end[slot]
+        if start_end < 0 or start_end <= end_end:
+            return None
+        if (eff_len - start_end) < self.budget:
+            return None
+
+        match_len = 0
+        max_check = min(len(self.forced_end_ids) - 1, eff_len)
+        for length in range(max_check, 0, -1):
+            if generated[eff_len - length : eff_len] == self.forced_end_ids[:length]:
+                match_len = length
+                break
+        self.forced_thinking_cap[slot] = True
+        if self.inner_end_len > 0 and match_len == self.inner_end_len - 1:
+            self.inner_end_pos[slot] = eff_len
+        if match_len == len(self.forced_end_ids) - 1:
+            self.forced_complete[slot] = True
+        return self.forced_end_ids[match_len]
+
+    def on_token_committed(self, slot: int, generated: list[int]) -> None:
+        """Update O(1) marker positions immediately after appending a committed token to `generated`."""
+        eff_len = len(generated)
+        s_len = len(self.start_ids)
+        if eff_len >= s_len and generated[eff_len - s_len : eff_len] == self.start_ids:
+            self.last_start_end[slot] = eff_len
+        e_len = len(self.natural_end_ids)
+        if eff_len >= e_len and generated[eff_len - e_len : eff_len] == self.natural_end_ids:
+            self.last_natural_end[slot] = eff_len
 
 
 def parse_harmony_output(raw_text: str, hit_max_tokens: bool) -> dict[str, Any]:
@@ -182,15 +305,28 @@ def generate_batch_fast(
     seed: int = 42,
     stop_ids: list[int],
     compact_every: int = 16,
+    thinking_token_budget: int | None = None,
+    banned_token_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Fast lossless B200 generation: length-sorted, micro-chunked prefill (`logits_to_keep=1`), active-row compaction."""
     import torch
+
+    if thinking_token_budget is not None and int(thinking_token_budget) < 0:
+        raise ValueError(f"thinking_token_budget must be >= 0 or None, got {thinking_token_budget}")
+
+    device = getattr(model, "_halo_device", "cuda:0")
+    is_cuda = str(device).startswith("cuda")
+    banned_t = (
+        torch.tensor(sorted({int(x) for x in banned_token_ids if x is not None and int(x) >= 0}), device=device, dtype=torch.long)
+        if banned_token_ids
+        else None
+    )
 
     n = len(rendered_prompts)
     tok_lens = [len(tok.encode(p, add_special_tokens=False)) for p in rendered_prompts]
     order = sorted(range(n), key=lambda i: tok_lens[i])
     stop_set = set(stop_ids)
-    stop_tensor = torch.tensor(stop_ids, device="cuda:0", dtype=torch.long)
+    stop_tensor = torch.tensor(stop_ids, device=device, dtype=torch.long)
 
     results: list[dict[str, Any] | None] = [None] * n
     t_all = time.monotonic()
@@ -206,6 +342,12 @@ def generate_batch_fast(
         full_mask = enc["attention_mask"]
         pin_len = int(full_ids.shape[1])
 
+        budget_ctrl = (
+            HarmonyThinkingBudgetController.from_tokenizer(tok, budget=int(thinking_token_budget), num_slots=cur_bs)
+            if thinking_token_budget is not None
+            else None
+        )
+
         # Micro-chunked prefill with `logits_to_keep=1` -> avoids 205 GB full-prefill logits OOM!
         t_b0 = time.monotonic()
         chunk_caches = []
@@ -213,8 +355,8 @@ def generate_batch_fast(
         with torch.inference_mode():
             for c_start in range(0, cur_bs, prefill_chunk):
                 c_end = min(cur_bs, c_start + prefill_chunk)
-                c_ids = full_ids[c_start:c_end].to("cuda:0", non_blocking=True)
-                c_mask = full_mask[c_start:c_end].to("cuda:0", non_blocking=True)
+                c_ids = full_ids[c_start:c_end].to(device, non_blocking=True)
+                c_mask = full_mask[c_start:c_end].to(device, non_blocking=True)
                 # Explicit position_ids for left-padded sequences
                 c_pos = c_mask.long().cumsum(-1) - 1
                 c_pos.masked_fill_(c_mask == 0, 0)
@@ -234,27 +376,44 @@ def generate_batch_fast(
             del chunk_caches, chunk_last_logits
 
             # Seed generator deterministically for this batch + seed
-            gen = torch.Generator(device="cuda:0")
+            gen = torch.Generator(device=device)
             gen.manual_seed(int(seed) * 100003 + b_start)
 
-            active_mask = full_mask.to("cuda:0", non_blocking=True)
+            active_mask = full_mask.to(device, non_blocking=True)
             active_pos = active_mask.long().sum(dim=-1, keepdim=True) - 1  # last prompt token position
             active_slots = list(range(cur_bs))
             generated_lists: list[list[int]] = [[] for _ in range(cur_bs)]
             finished_flags = [False] * cur_bs
 
             # Step 0 token from prefill logits
+            if banned_t is not None and banned_t.numel() > 0:
+                next_logits = next_logits.clone()
+                next_logits.index_fill_(-1, banned_t, float("-inf"))
             next_tok = _sample_next_tokens(next_logits, temperature=temperature, top_p=top_p, generator=gen)
             del next_logits
 
             for step in range(max_new_tokens):
                 tok_cpu = next_tok.tolist()
+                if budget_ctrl is not None:
+                    any_forced = False
+                    for local_i, slot in enumerate(active_slots):
+                        if finished_flags[slot]:
+                            continue
+                        forced_tid = budget_ctrl.next_forced_token(slot, generated_lists[slot])
+                        if forced_tid is not None:
+                            tok_cpu[local_i] = forced_tid
+                            any_forced = True
+                    if any_forced:
+                        next_tok = torch.tensor(tok_cpu, device=device, dtype=next_tok.dtype)
+
                 newly_done = False
                 for local_i, slot in enumerate(active_slots):
                     if finished_flags[slot]:
                         continue
                     tid = int(tok_cpu[local_i])
                     generated_lists[slot].append(tid)
+                    if budget_ctrl is not None:
+                        budget_ctrl.on_token_committed(slot, generated_lists[slot])
                     if tid in stop_set:
                         finished_flags[slot] = True
                         newly_done = True
@@ -270,7 +429,7 @@ def generate_batch_fast(
                     if not keep_local:
                         break
                     if len(keep_local) < len(active_slots):
-                        keep_t = torch.tensor(keep_local, device="cuda:0", dtype=torch.long)
+                        keep_t = torch.tensor(keep_local, device=device, dtype=torch.long)
                         _select_cache_indices(past_kv, keep_t)
                         active_mask = active_mask.index_select(0, keep_t)
                         active_pos = active_pos.index_select(0, keep_t)
@@ -278,10 +437,10 @@ def generate_batch_fast(
                         active_slots = [active_slots[li] for li in keep_local]
 
                 # Advance 1 decode step for all active rows
-                ones = torch.ones((len(active_slots), 1), device="cuda:0", dtype=active_mask.dtype)
+                ones = torch.ones((len(active_slots), 1), device=device, dtype=active_mask.dtype)
                 active_mask = torch.cat([active_mask, ones], dim=1)
                 active_pos = active_pos + 1
-                cache_pos = torch.tensor([pin_len + step], device="cuda:0", dtype=torch.long)
+                cache_pos = torch.tensor([pin_len + step], device=device, dtype=torch.long)
                 out = model(
                     input_ids=next_tok.unsqueeze(-1),
                     attention_mask=active_mask,
@@ -292,11 +451,16 @@ def generate_batch_fast(
                     logits_to_keep=1,
                 )
                 past_kv = out.past_key_values
-                next_tok = _sample_next_tokens(out.logits[:, -1, :], temperature=temperature, top_p=top_p, generator=gen)
+                step_logits = out.logits[:, -1, :]
+                if banned_t is not None and banned_t.numel() > 0:
+                    step_logits = step_logits.clone()
+                    step_logits.index_fill_(-1, banned_t, float("-inf"))
+                next_tok = _sample_next_tokens(step_logits, temperature=temperature, top_p=top_p, generator=gen)
                 del out
 
             del past_kv, active_mask, active_pos, next_tok
-            torch.cuda.empty_cache()
+            if is_cuda:
+                torch.cuda.empty_cache()
 
         b_sec = time.monotonic() - t_b0
         b_out_toks = sum(len(g) for g in generated_lists)
@@ -318,6 +482,7 @@ def generate_batch_fast(
                 "input_tokens": tok_lens[orig_idx],
                 "output_tokens": len(g_ids),
                 "hit_max_tokens": hit_max,
+                "forced_thinking_cap": bool(budget_ctrl.forced_thinking_cap[slot]) if budget_ctrl is not None else False,
                 "raw_text": raw_txt,
                 **parsed,
             }
@@ -735,6 +900,8 @@ def grade_generations_subset(
 
             base_out = cand_out = gold_out = ""
             base_reason = cand_reason = gold_reason = ""
+            base_exc = cand_exc = gold_exc = ""
+            base_err = cand_err = gold_err = ""
             antihack_reasons: list[str] = []
             extracted_code = ""
             if g["is_truncated"]:
@@ -756,6 +923,8 @@ def grade_generations_subset(
                     extracted_code = gr.antihack.code or ""
                 if gr.gold is not None:
                     gold_out, gold_reason = gr.gold.outcome.value, gr.gold.reason
+                    gold_exc = gr.gold.exc_type
+                    gold_err = format_error_summary(gr.gold)
 
                 # True 100% GOLD-FREE `(base, candidate)` inference execution (even when gold short-circuited!)
                 if antihack_ok and gr.antihack is not None and (gr.base is None or gr.candidate is None):
@@ -782,13 +951,17 @@ def grade_generations_subset(
                         )
                     if b_res is not None:
                         base_out, base_reason = b_res.outcome.value, b_res.reason
+                        base_exc, base_err = b_res.exc_type, format_error_summary(b_res)
                     if c_res is not None:
                         cand_out, cand_reason = c_res.outcome.value, c_res.reason
+                        cand_exc, cand_err = c_res.exc_type, format_error_summary(c_res)
                 else:
                     if gr.base is not None:
                         base_out, base_reason = gr.base.outcome.value, gr.base.reason
+                        base_exc, base_err = gr.base.exc_type, format_error_summary(gr.base)
                     if gr.candidate is not None:
                         cand_out, cand_reason = gr.candidate.outcome.value, gr.candidate.reason
+                        cand_exc, cand_err = gr.candidate.exc_type, format_error_summary(gr.candidate)
 
             return {
                 "prompt_idx": g["prompt_idx"],
@@ -802,6 +975,7 @@ def grade_generations_subset(
                 "input_tokens": g["input_tokens"],
                 "output_tokens": g["output_tokens"],
                 "hit_max_tokens": g["hit_max_tokens"],
+                "forced_thinking_cap": bool(g.get("forced_thinking_cap", False)),
                 "is_truncated": g["is_truncated"],
                 "is_abstain": g["is_abstain"],
                 "tier": tier,
@@ -810,10 +984,16 @@ def grade_generations_subset(
                 "antihack_reasons": antihack_reasons,
                 "base_outcome": base_out,
                 "base_reason": base_reason,
+                "base_exc_type": base_exc,
+                "base_error_summary": base_err,
                 "cand_outcome": cand_out,
                 "cand_reason": cand_reason,
+                "cand_exc_type": cand_exc,
+                "cand_error_summary": cand_err,
                 "gold_outcome": gold_out,
                 "gold_reason": gold_reason,
+                "gold_exc_type": gold_exc,
+                "gold_error_summary": gold_err,
                 "analysis_text": g["analysis_text"],
                 "final_text": g["final_text"],
                 "extracted_code": extracted_code,
@@ -862,6 +1042,8 @@ def score_single_model(
     top_p: float,
     reasoning_effort: str,
     grade_workers: int,
+    thinking_token_budget: int | None = None,
+    ban_call_token: bool = True,
 ) -> dict[str, Any]:
     import gc
     import torch
@@ -883,26 +1065,34 @@ def score_single_model(
         for tid in eos_raw:
             if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
                 stop_ids.append(tid)
-    for st in ("<|return|>", "<|call|>"):
+    for st in ("<|return|>", "<|endoftext|>"):
         tid = tok.convert_tokens_to_ids(st)
         if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
             stop_ids.append(tid)
+
+    banned_ids: list[int] | None = None
+    call_tid = tok.convert_tokens_to_ids("<|call|>")
+    if ban_call_token and isinstance(call_tid, int) and call_tid >= 0:
+        banned_ids = [call_tid]
+    elif not ban_call_token and isinstance(call_tid, int) and call_tid >= 0 and call_tid not in stop_ids:
+        stop_ids.append(call_tid)
 
     rendered = [
         render_verifier_prompt(tok, p["system_content"], p["user_content"], reasoning_effort=reasoning_effort)
         for p in prompts
     ]
 
+    attn_impl = "flash_attention_4" if (torch.cuda.is_available() and 10 <= torch.cuda.get_device_capability(0)[0] < 12) else "flex_attention"
     t_load0 = time.monotonic()
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         dtype=torch.bfloat16,
-        attn_implementation="flash_attention_4",
+        attn_implementation=attn_impl,
         device_map="cuda:0",
     )
     model.eval()
     load_sec = round(time.monotonic() - t_load0, 2)
-    print(f"[MODEL] Loaded {model_id} in {load_sec}s on {torch.cuda.get_device_name(0)}", flush=True)
+    print(f"[MODEL] Loaded {model_id} in {load_sec}s on {torch.cuda.get_device_name(0)} (attn={attn_impl}, ban_call={banned_ids})", flush=True)
 
     all_gens: list[dict[str, Any]] = []
     t_gen0 = time.monotonic()
@@ -918,6 +1108,8 @@ def score_single_model(
             top_p=top_p,
             seed=s,
             stop_ids=stop_ids,
+            thinking_token_budget=thinking_token_budget,
+            banned_token_ids=banned_ids,
         )
         all_gens.extend(seed_gens)
     gen_sec = round(time.monotonic() - t_gen0, 2)
@@ -942,7 +1134,13 @@ def score_single_model(
     return {
         "model_id": model_id,
         "reasoning_effort": reasoning_effort,
-        "sampling": {"temperature": temperature, "top_p": top_p, "max_new_tokens": max_new_tokens, "seeds": seeds},
+        "sampling": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_new_tokens": max_new_tokens,
+            "thinking_token_budget": thinking_token_budget,
+            "seeds": seeds,
+        },
         "timing_sec": {
             "load": load_sec,
             "generate": gen_sec,
@@ -969,6 +1167,12 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=48)
     ap.add_argument("--prefill-chunk", type=int, default=4)
     ap.add_argument("--max-new-tokens", type=int, default=3072)
+    ap.add_argument(
+        "--thinking-token-budget",
+        type=int,
+        default=None,
+        help="Optional Harmony analysis-channel token cap; forces close-analysis/open-final transition when hit.",
+    )
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--reasoning-effort", type=str, default="medium")
@@ -1011,6 +1215,7 @@ def main() -> None:
             top_p=args.top_p,
             reasoning_effort=args.reasoning_effort,
             grade_workers=args.grade_workers,
+            thinking_token_budget=args.thinking_token_budget,
         )
         payload["result"] = res
         brief = {k: v for k, v in res.items() if k != "records"}
@@ -1029,6 +1234,7 @@ def main() -> None:
             top_p=args.top_p,
             reasoning_effort=args.reasoning_effort,
             grade_workers=args.grade_workers,
+            thinking_token_budget=args.thinking_token_budget,
         )
         trained_res = score_single_model(
             model_id=args.trained_model,
@@ -1043,6 +1249,7 @@ def main() -> None:
             top_p=args.top_p,
             reasoning_effort=args.reasoning_effort,
             grade_workers=args.grade_workers,
+            thinking_token_budget=args.thinking_token_budget,
         )
         paired = compute_paired_delta(base_res["records"], trained_res["records"], seeds=args.seeds)
         payload["base"] = base_res
