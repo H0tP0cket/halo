@@ -28,4 +28,4 @@ We selected issue descriptions and diffs, excerpted repository files, rendered p
 
 ## Evidence scope
 
-[Development measurements](evidence/development.json) include validation runs used for selection. The entry **Arm C** denotes the offline GRPO candidate. The earlier **v5 SFT** experiment was distinct. Most of the gain over Base came from clean wins. The interval for the change in broken catches includes zero. No final benchmark result has been filled in.
+[Development measurements](evidence/development.json) include validation runs used for selection. The entry **Arm C** denotes the offline GRPO candidate. The earlier **v5 SFT** experiment was distinct. Most of the gain over Base came from clean wins. The interval for the change in broken catches includes zero. Sealed held-out Test80 paired evaluation results are recorded in [test80_paired_summary.json](evidence/test80_paired_summary.json), [test80_workflow_summary.json](evidence/test80_workflow_summary.json), and [test80_cleanspec_wc_summary.json](evidence/test80_cleanspec_wc_summary.json).

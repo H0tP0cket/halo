@@ -31,7 +31,7 @@ track: "ft-gpt-oss"
 partner_tracks: ["white-circle", "modal", "nebius"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Patch Replay: executable regression tests for proposed Python fixes"
+title: "Witness: executable regression tests for proposed Python fixes"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "We trained GPT-OSS-20B with Halo offline GRPO (single-stage LoRA, 84 steps, 3x final-channel weighting plus catch-vs-miss bonus on 23 pure-contrast groups) to generate executable regression tests for proposed Python fixes. On sealed Test80 (80 issues, 3 seeds), it raises paired Exact by +5.63 pp (20.83% to 26.46%), cuts Clean-Spec White Circle integrity violations by 31.9% relative (16.84% to 11.47%, p=0.0115), and delivers 1.70x higher output-token efficiency (1.84x WC-gated) in a practical multi-attempt regression-test workflow where 2 trained attempts beat Base in 3 across all 6 seed orders."
@@ -129,8 +129,7 @@ finetune:
   generated_with: ["HF Jobs: unsloth/gpt-oss-20b-BF16", "Google Colab: unsloth/gpt-oss-20b-BF16", "Nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017", "Nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", "Nebius: zai-org/GLM-5.4", "Nebius: moonshotai/Kimi-K3.1-Pro", "Upstream traces: DeepSeek-V4-Flash-0731", "Upstream traces: MiniMax-M2.5", "Upstream traces: Qwen/Qwen3-Coder-480B-A35B-Instruct", "Upstream traces: Qwen3.5-122B-A10B", "Upstream traces: Qwen3.6-27B", "Upstream traces: Qwen3.8-27B"]
   eval_command: "python competition/verifier/release/eval.py --model sidsri06/halo-patch-replay-20b --dataset sidsri06/halo-patch-replay-eval --out /tmp/verifier-result.json"
   eval_data: "https://huggingface.co/datasets/sidsri06/halo-patch-replay-eval"
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  post: "https://x.com/sidsri0/status/2132384340147646848"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -156,7 +155,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
