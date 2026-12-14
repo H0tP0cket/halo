@@ -178,7 +178,8 @@ def _resolve_init_model(init_model: str, init_adapter: str, run_tag: str) -> tup
 
 
 def _prepare_splits(args, data_path: Path, mode: str):
-    rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with data_path.open(encoding="utf-8") as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
     if args.legacy_reproduction:
         if any("rollout_refs" in row or isinstance(row.get("prompt"), dict) for row in rows):
             raise ValueError("Legacy reproduction only accepts historical text groups")
@@ -214,11 +215,24 @@ def _prepare_splits(args, data_path: Path, mode: str):
     return apply_manifest(rows, manifest, seed=args.seed)
 
 
+_HALO_GRPO_OVERLAYS: tuple[tuple[str, str], ...] = (
+    ("prompt_completion.py", "halo/data/pipeline/prompt_completion.py"),
+    ("grpo_offline.py", "halo/configs/grpo_offline.py"),
+    ("group_sampler.py", "halo/trainers/grpo/offline/group_sampler.py"),
+    ("group_rows.py", "halo/trainers/grpo/offline/group_rows.py"),
+    ("offline_grpo.py", "halo/data/collators/offline_grpo.py"),
+    ("trainer.py", "halo/trainers/grpo/offline/trainer.py"),
+)
+
+
 def _sampled_bootstrap(job_dir: Path, workspace: Path) -> str:
-    """Use the uploaded reader in an isolated copy of the image package."""
+    """Use the uploaded Halo GRPO overlays in an isolated copy of the image package."""
     root = Path(tempfile.mkdtemp(prefix="halo-sampled-"))
     shutil.copytree(workspace / "halo", root / "halo", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copyfile(job_dir / "prompt_completion.py", root / "halo/data/pipeline/prompt_completion.py")
+    for bundle_name, rel_dst in _HALO_GRPO_OVERLAYS:
+        src = job_dir / bundle_name
+        if src.is_file():
+            shutil.copyfile(src, root / rel_dst)
     return (
         f"sys.path.insert(0, {str(root)!r}); "
         "from halo.data.pipeline.prompt_completion import _sampled_ids; "
@@ -251,6 +265,66 @@ def _training_inputs(args: argparse.Namespace, parent_chain: list[str]) -> dict[
     }
 
 
+def _row_final_weight(row: dict[str, Any], weight: float, scope: str) -> float:
+    if weight <= 1.0:
+        return 1.0
+    if scope == "all":
+        return float(weight)
+    if scope == "broken":
+        return float(weight) if not bool(row.get("candidate_is_clean")) else 1.0
+    return float(weight) if row.get("group_tag") == "pure_catch_vs_valid_miss" else 1.0
+
+
+def _z_norm_ddof1(rewards: list[float]) -> list[float]:
+    n = len(rewards)
+    if n < 2:
+        return [0.0] * n
+    mean = sum(rewards) / n
+    var = sum((x - mean) ** 2 for x in rewards) / (n - 1)
+    std = var ** 0.5
+    return [(x - mean) / (std + 1e-4) for x in rewards]
+
+
+def _compute_detection_adv_adjustments(
+    rows: list[dict[str, Any]],
+    bonus: float,
+    advantage_method: str,
+) -> tuple[list[list[float]], float, int]:
+    """Compute zero-sum post-z_norm detection offsets on broken catch-vs-valid-miss groups
+    and a global scale factor preserving exact mean(|adv|/group_size) across the split."""
+    if bonus <= 0.0:
+        return [[0.0] * len(r["rewards"]) for r in rows], 1.0, 0
+    if advantage_method != "z_norm":
+        raise ValueError(f"--detection-adv-bonus requires advantage_method='z_norm', got {advantage_method!r}")
+    offsets_list: list[list[float]] = []
+    orig_mass = 0.0
+    new_mass = 0.0
+    matched = 0
+    for r in rows:
+        rewards = [float(x) for x in r["rewards"]]
+        outcomes = r.get("outcomes") or [""] * len(rewards)
+        if len(outcomes) != len(rewards):
+            raise ValueError(f"Row {r.get('instance_id')} has {len(outcomes)} outcomes for {len(rewards)} rewards")
+        base_adv = _z_norm_ddof1(rewards)
+        offs = [0.0] * len(rewards)
+        if not bool(r.get("candidate_is_clean")):
+            c_idx = [i for i, (o, rw) in enumerate(zip(outcomes, rewards, strict=True)) if o == "VALID_CATCH" and rw > 0]
+            vm_idx = [i for i, (o, rw) in enumerate(zip(outcomes, rewards, strict=True)) if o == "VALID_MISS" and rw < 0]
+            if c_idx and vm_idx:
+                pos_mass = sum(a for a in base_adv if a > 0)
+                for i in c_idx:
+                    offs[i] = bonus * (pos_mass / len(c_idx))
+                for i in vm_idx:
+                    offs[i] = -bonus * (pos_mass / len(vm_idx))
+                matched += 1
+        k = max(1, len(rewards))
+        orig_mass += sum(abs(a) for a in base_adv) / k
+        new_mass += sum(abs(a + o) for a, o in zip(base_adv, offs, strict=True)) / k
+        offsets_list.append(offs)
+    scale = (orig_mass / new_mass) if new_mass > 0 else 1.0
+    return offsets_list, float(scale), matched
+
+
 def _run_incontainer_grpo(args: argparse.Namespace) -> None:
     from datasets import Dataset, DatasetDict
 
@@ -264,8 +338,44 @@ def _run_incontainer_grpo(args: argparse.Namespace) -> None:
 
     # Keep only columns Halo offline GRPO expects to avoid mixed-type arrow schema surprises
     keep_cols = ("prompt", "completions", "rewards")
-    tr_clean = [{k: r[k] for k in keep_cols} for r in train_rows]
-    ev_clean = [{k: r[k] for k in keep_cols} for r in eval_rows]
+    use_final_weight = float(args.final_channel_weight) > 1.0
+    det_bonus = float(getattr(args, "detection_adv_bonus", 0.0))
+    if det_bonus < 0.0:
+        raise ValueError(f"--detection-adv-bonus must be >= 0.0, got {det_bonus}")
+    tr_offsets, det_adv_scale, det_bonus_groups = _compute_detection_adv_adjustments(
+        train_rows, det_bonus, str(args.advantage_method)
+    )
+    if det_bonus > 0.0 and det_bonus_groups == 0:
+        raise ValueError(
+            f"--detection-adv-bonus={det_bonus} matched 0 train groups; check outcomes / candidate_is_clean metadata."
+        )
+    tr_clean = []
+    weighted_train_groups = 0
+    for r, offs in zip(train_rows, tr_offsets, strict=True):
+        item = {k: r[k] for k in keep_cols}
+        if use_final_weight:
+            fw = _row_final_weight(r, float(args.final_channel_weight), str(args.final_weight_scope))
+            item["final_weight"] = fw
+            if fw > 1.0:
+                weighted_train_groups += 1
+        if det_bonus > 0.0:
+            item["advantage_offsets"] = offs
+            item["advantage_scale"] = det_adv_scale
+        tr_clean.append(item)
+    if use_final_weight and weighted_train_groups == 0:
+        raise ValueError(
+            f"--final-channel-weight={args.final_channel_weight} (scope={args.final_weight_scope}) matched 0 train groups; "
+            "check group_tag / candidate_is_clean metadata before training."
+        )
+    ev_clean = []
+    for r in eval_rows:
+        item = {k: r[k] for k in keep_cols}
+        if use_final_weight:
+            item["final_weight"] = _row_final_weight(r, float(args.final_channel_weight), str(args.final_weight_scope))
+        if det_bonus > 0.0:
+            item["advantage_offsets"] = [0.0] * len(r["rewards"])
+            item["advantage_scale"] = 1.0
+        ev_clean.append(item)
     ds_dir = Path("/tmp/ds_grpo_repo_split")
     if ds_dir.exists():
         shutil.rmtree(ds_dir)
@@ -274,6 +384,16 @@ def _run_incontainer_grpo(args: argparse.Namespace) -> None:
     local_ckpt = Path(f"/tmp/ckpt_{args.run_tag}")
     if local_ckpt.exists():
         shutil.rmtree(local_ckpt)
+
+    n_train_comps = sum(len(r["completions"]) for r in train_rows)
+    steps_per_ep = max(1, n_train_comps // max(1, int(args.grad_accum)))
+    total_est_steps = max(1, int(round(steps_per_ep * float(args.epochs))))
+    if args.save_quarters:
+        save_steps = max(1, total_est_steps // 4)
+        save_cfg = f"save_strategy: steps\nsave_steps: {save_steps}\nsave_total_limit: 4"
+    else:
+        save_steps = None
+        save_cfg = "save_strategy: epoch\nsave_total_limit: 1"
 
     lora_yaml, has_exp = _lora_modules_yaml(args.lora_scope)
     merge_exp_line = "merge_expert_lora_on_save: true\n" if has_exp else ""
@@ -303,6 +423,8 @@ kl_beta: {args.kl_beta}
 min_log_prob: {args.min_log_prob}
 drop_degenerate_groups: true
 use_chunked_grpo_logprobs: true
+group_paired: {"true" if args.group_paired else "false"}
+final_channel_weight: {args.final_channel_weight}
 
 max_prompt_length: {args.max_prompt_length}
 max_completion_length: {args.max_completion_length}
@@ -317,8 +439,7 @@ lr_scheduler_type: cosine
 warmup_steps: {args.warmup_steps}
 logging_steps: 1
 logging_first_step: true
-save_strategy: epoch
-save_total_limit: 1
+{save_cfg}
 save_only_model: true
 eval_strategy: epoch
 report_to: none
@@ -339,8 +460,10 @@ seed: {args.seed}
     if not args.legacy_reproduction:
         entry = str(job_dir / "offline.py")
         overlay = _sampled_bootstrap(job_dir, Path("/workspace"))
-        for name in ("prompt_completion.py", "offline.py"):
-            training_inputs[name + "_sha256"] = hashlib.sha256((job_dir / name).read_bytes()).hexdigest()
+        for name in ("offline.py", *(b for b, _ in _HALO_GRPO_OVERLAYS)):
+            fp = job_dir / name
+            if fp.is_file():
+                training_inputs[name + "_sha256"] = hashlib.sha256(fp.read_bytes()).hexdigest()
     bootstrap_code = (
         "import sys, runpy, torch._dynamo as _d; "
         "_d.config.cache_size_limit = 256; "
@@ -369,16 +492,27 @@ seed: {args.seed}
     if rc != 0:
         raise RuntimeError(f"Halo Offline GRPO failed rc={rc}")
 
+    subs = sorted(local_ckpt.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
     src_ckpt = local_ckpt
     if not (src_ckpt / "config.json").is_file() and not (src_ckpt / "adapter_config.json").is_file():
-        subs = sorted(local_ckpt.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
         if not subs:
             raise FileNotFoundError(f"No GRPO checkpoint found under {local_ckpt}")
         src_ckpt = subs[-1]
 
+    uploaded_adapters: list[dict[str, str]] = []
+    if args.save_quarters and subs:
+        for ck in subs:
+            if ck == src_ckpt:
+                continue
+            (ck / "halo_recipe.yaml").write_text(cfg_yaml, encoding="utf-8")
+            dst = Path(f"/vol/adapters/{args.run_tag}/{ck.name}")
+            _save_adapter_to_bucket(ck, dst, parent_chain=parent_chain)
+            uploaded_adapters.append({"label": ck.name, "adapter_vol_path": str(dst)})
+
     (src_ckpt / "halo_recipe.yaml").write_text(cfg_yaml, encoding="utf-8")
     adapter_dst = Path(f"/vol/adapters/{args.run_tag}/final")
     _save_adapter_to_bucket(src_ckpt, adapter_dst, parent_chain=parent_chain)
+    uploaded_adapters.append({"label": "final", "adapter_vol_path": str(adapter_dst)})
     patched: list[str] = []
     if args.push_merged_hub and args.hub_repo_id:
         merged_ckpt = _maybe_merge_peft_to_bf16(src_ckpt, eff_init_model, Path(f"/tmp/merged_{args.run_tag}"))
@@ -399,6 +533,18 @@ seed: {args.seed}
         "hub_repo_id": args.hub_repo_id,
         "train_groups": len(train_rows),
         "eval_groups": len(eval_rows),
+        "train_completions": n_train_comps,
+        "steps_per_ep_est": steps_per_ep,
+        "save_quarters": bool(args.save_quarters),
+        "save_steps": save_steps,
+        "group_paired": bool(args.group_paired),
+        "final_channel_weight": float(args.final_channel_weight),
+        "final_weight_scope": str(args.final_weight_scope),
+        "weighted_train_groups": weighted_train_groups,
+        "detection_adv_bonus": det_bonus,
+        "detection_bonus_groups": det_bonus_groups,
+        "detection_adv_scale": round(det_adv_scale, 6),
+        "uploaded_adapters": uploaded_adapters,
         "train_sec": train_sec,
         "total_sec": round(time.monotonic() - t0, 2),
         "use_cache_patched": patched,
@@ -656,7 +802,25 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
         raise FileNotFoundError(dataset_path)
 
     remote_prefix = f"jobs/{args.run_tag}"
-    _prepare_splits(args, dataset_path, mode)
+    tr_check, _ = _prepare_splits(args, dataset_path, mode)
+    if mode == "grpo" and float(args.final_channel_weight) > 1.0:
+        n_w = sum(1 for r in tr_check if _row_final_weight(r, float(args.final_channel_weight), str(args.final_weight_scope)) > 1.0)
+        if n_w == 0:
+            raise ValueError(
+                f"Preflight rejected: --final-channel-weight={args.final_channel_weight} (scope={args.final_weight_scope}) matched 0 train groups"
+            )
+    if mode == "grpo" and float(getattr(args, "detection_adv_bonus", 0.0)) > 0.0:
+        _, det_scale, n_det = _compute_detection_adv_adjustments(
+            tr_check, float(args.detection_adv_bonus), str(args.advantage_method)
+        )
+        if n_det == 0:
+            raise ValueError(
+                f"Preflight rejected: --detection-adv-bonus={args.detection_adv_bonus} matched 0 train groups"
+            )
+        print(
+            f"[PREFLIGHT] detection_adv_bonus={args.detection_adv_bonus}: matched {n_det}/{len(tr_check)} train groups (scale={det_scale:.4f})",
+            flush=True,
+        )
     extra_files = {}
     split_flags = ["--legacy-reproduction"]
     if not args.legacy_reproduction:
@@ -666,7 +830,8 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
         if mode == "grpo":
             root = script_path.parents[2]
             extra_files["offline.py"] = root / "scripts/training/grpo/offline.py"
-            extra_files["prompt_completion.py"] = root / "halo/data/pipeline/prompt_completion.py"
+            for bundle_name, rel_path in _HALO_GRPO_OVERLAYS:
+                extra_files[bundle_name] = root / rel_path
         else:
             extra_files["admission.json"] = args.admission_summary
             split_flags.extend(["--admission-summary", f"/vol/{remote_prefix}/admission.json"])
@@ -716,7 +881,14 @@ def _launch_hf_job(mode: str, args: argparse.Namespace) -> None:
             "--min-log-prob", str(args.min_log_prob),
             "--max-prompt-length", str(args.max_prompt_length),
             "--max-completion-length", str(args.max_completion_length),
+            "--final-channel-weight", str(args.final_channel_weight),
+            "--final-weight-scope", str(args.final_weight_scope),
+            "--detection-adv-bonus", str(args.detection_adv_bonus),
         ])
+        if args.group_paired:
+            incontainer_cmd.append("--group-paired")
+        if args.save_quarters:
+            incontainer_cmd.append("--save-quarters")
     else:
         incontainer_cmd.extend([
             "--sdpg-beta-base", str(args.sdpg_beta_base),
@@ -810,6 +982,11 @@ def _add_grpo_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--min-log-prob", type=float, default=-3.0)
     p.add_argument("--max-prompt-length", type=int, default=24576)
     p.add_argument("--max-completion-length", type=int, default=4096)
+    p.add_argument("--group-paired", action="store_true", help="Keep sibling completions contiguous & packed inside each optimizer step")
+    p.add_argument("--final-channel-weight", type=float, default=1.0, help="Relative weight (>=1.0) on <|channel|>final tokens")
+    p.add_argument("--final-weight-scope", default="pure_contrast", choices=["pure_contrast", "broken", "all"])
+    p.add_argument("--detection-adv-bonus", type=float, default=0.0, help="Zero-sum post-z_norm bonus on broken VALID_CATCH vs VALID_MISS pairs (0.0=off)")
+    p.add_argument("--save-quarters", action="store_true", help="Save & export quarterly checkpoints in addition to final")
 
 
 def _add_sd_args(p: argparse.ArgumentParser) -> None:

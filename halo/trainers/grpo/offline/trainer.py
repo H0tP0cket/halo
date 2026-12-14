@@ -320,11 +320,23 @@ class OfflineGRPOTrainer(
         )
         return self._replica_mean_across_ranks(step_normalizer) / len(batch_samples)
 
+    @staticmethod
+    def _effective_loss_mask(batch: dict[str, torch.Tensor], base_mask: torch.Tensor) -> torch.Tensor:
+        weights = batch.get("completion_token_weights")
+        if weights is None:
+            return base_mask
+        return base_mask.to(dtype=torch.float32) * weights.to(device=base_mask.device, dtype=torch.float32)
+
     def _row_loss_token_counts(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """Each row's supervised-token count, as the loss counts it: from the full-row labels every CP rank holds."""
         if self.parallelism_config.is_cp_mode:
+            if "completion_token_weights" in batch:
+                return (
+                    (batch["labels"] != LABEL_IGNORE_INDEX).to(dtype=torch.float32)
+                    * batch["completion_token_weights"].to(device=batch["labels"].device, dtype=torch.float32)
+                ).sum(dim=1, dtype=torch.float32)
             return loss_token_counts_per_row(batch["labels"]).float()
-        return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
+        return self._effective_loss_mask(batch, batch["completion_attention_mask"]).sum(dim=1, dtype=torch.float32)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
@@ -364,10 +376,11 @@ class OfflineGRPOTrainer(
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
+        loss_mask = self._effective_loss_mask(inputs, completion_mask)
 
         loss = offline_loss(
             per_token_loss,
-            completion_mask,
+            loss_mask,
             inputs["group_size"],
             loss_type=self.loss_type,
             max_completion_length=self.max_completion_length,
@@ -401,13 +414,23 @@ class OfflineGRPOTrainer(
             local_logps, advantages, ref_logps, self._live_min_log_prob
         )
         supervised = local_labels != LABEL_IGNORE_INDEX
+        if "completion_token_weights" in inputs:
+            start, _ = cp_chunk_bounds(ids.size(1), self.cp_config.cp_rank, self.cp_config.cp_size)
+            local_w = inputs["completion_token_weights"][:, start + 1 : start + 1 + local_logps.size(1)].to(
+                device=supervised.device, dtype=torch.float32
+            )
+            cp_loss_mask = supervised.to(dtype=torch.float32) * local_w
+            row_counts = self._row_loss_token_counts(inputs)
+        else:
+            cp_loss_mask = supervised
+            row_counts = loss_token_counts_per_row(labels)
         loss = offline_loss(
             per_token_loss,
-            supervised,
+            cp_loss_mask,
             inputs["group_size"],
             loss_type=self.loss_type,
             max_completion_length=self.max_completion_length,
-            row_token_counts=loss_token_counts_per_row(labels),
+            row_token_counts=row_counts,
             cp_config=self.cp_config,
             normalizer=normalizer,
         )

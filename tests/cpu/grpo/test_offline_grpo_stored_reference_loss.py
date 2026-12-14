@@ -43,7 +43,7 @@ def _oracle(scores, batch, *, floor, loss_type, formulation):
     delta = torch.minimum(reference, policy.detach() + 5.0) - policy
     weights = policy.exp() if formulation == "prob_weighted" else policy
     tokens = -weights * batch["advantage"].unsqueeze(1) + 0.2 * (delta.exp() - delta - 1)
-    mask = batch["completion_attention_mask"]
+    mask = batch["completion_attention_mask"] * batch.get("completion_token_weights", 1)
     group_weights = batch["group_size"].float().reciprocal()
     rows = (tokens * mask).sum(1) * group_weights
     counts = mask.sum(1).float()
@@ -54,6 +54,7 @@ def _oracle(scores, batch, *, floor, loss_type, formulation):
     return rows.sum() / (group_weights.sum() * 4)
 
 
+@pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize(
     "floor,formulation,loss_type",
     [
@@ -65,7 +66,7 @@ def _oracle(scores, batch, *, floor, loss_type, formulation):
         (None, "reinforce", "dr_grpo"),
     ],
 )
-def test_loss_consumes_stored_raw_reference_at_the_live_scheduled_floor(loss_type, formulation, floor):
+def test_loss_consumes_stored_raw_reference_at_the_live_scheduled_floor(loss_type, formulation, floor, weighted):
     trainer = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
     trainer.model = _Policy()
     trainer.model.min_log_prob = floor
@@ -80,6 +81,9 @@ def test_loss_consumes_stored_raw_reference_at_the_live_scheduled_floor(loss_typ
     trainer.max_completion_length = 4
     trainer._sign_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
     batch = _batch()
+    if weighted:
+        # Nonzero padding weights prove that the completion mask still gates every token.
+        batch["completion_token_weights"] = torch.tensor([[1, 3, 3], [1, 3, 7], [1, 7, 7]])
     raw_reference = batch[REF_PER_TOKEN_LOGPS_COLUMN].clone()
     oracle_scores = trainer.model.scores.detach().clone().requires_grad_()
     expected = _oracle(oracle_scores, batch, floor=floor, loss_type=loss_type, formulation=formulation)

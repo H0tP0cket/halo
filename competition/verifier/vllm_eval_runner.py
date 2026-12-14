@@ -132,7 +132,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--submission-parity", action="store_true", help="Require the validation engine and token controls.")
     ap.add_argument("--parser-plugin", default="/opt/gpt_oss_reasoning_parser.py")
+    ap.add_argument("--base-snapshot", help="Local BF16 base for tokenizer and adapter merge.")
     args = ap.parse_args()
+    if args.base_snapshot and not args.submission_parity:
+        ap.error("--base-snapshot requires --submission-parity")
     parser_plugin = Path(args.parser_plugin)
     if args.submission_parity:
         version = importlib.metadata.version("vllm")
@@ -153,7 +156,7 @@ def main() -> None:
 
     # Tokenize once with reference gpt-oss tokenizer (same vocab/specials across all BF16 checkpoints)
     ref_tok_src = "unsloth/gpt-oss-20b-BF16" if not (Path(model_specs[0][1]).is_dir() and (Path(model_specs[0][1]) / "tokenizer.json").is_file()) else model_specs[0][1]
-    tok = AutoTokenizer.from_pretrained(ref_tok_src)
+    tok = AutoTokenizer.from_pretrained(args.base_snapshot or ref_tok_src)
     tok.chat_template = tpl_text
     stop_ids = sorted({
         tid
@@ -188,7 +191,14 @@ def main() -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from peft_merge_fast import materialize_model_if_adapter
 
-        served_model_id, is_tmp_merged = materialize_model_if_adapter(model_id, tag)
+        if args.submission_parity:
+            # The submission worker owns a temporary directory on the caller's scratch volume.
+            served_model_id, is_tmp_merged = materialize_model_if_adapter(
+                model_id, tag, work_root=out_dir / "merged",
+                base_snapshot=Path(args.base_snapshot) if args.base_snapshot else None,
+            )
+        else:
+            served_model_id, is_tmp_merged = materialize_model_if_adapter(model_id, tag)
         jobs = [(it, sample_idx_counter + offset) for offset in range(len(seeds)) for it in items]
         digest = generation_digest(
             served_model_id, items, tpl_text,

@@ -131,7 +131,9 @@ def _load_lora_deltas(adapter_dirs: list[Path]) -> tuple[str, dict[str, list[tup
     return base_id, deltas
 
 
-def materialize_model_if_adapter(model_ref: str, tag: str, work_root: Path = Path("/tmp/peft_merged")) -> tuple[str, bool]:
+def materialize_model_if_adapter(
+    model_ref: str, tag: str, work_root: Path = Path("/tmp/peft_merged"), *, base_snapshot: Path | None = None
+) -> tuple[str, bool]:
     """If `model_ref` is a PEFT adapter, merge onto base BF16 into `work_root/tag` and return `(merged_path, True)`.
     Otherwise return `(model_ref, False)` unchanged."""
     ad_dir = _resolve_adapter_dir(model_ref)
@@ -144,7 +146,9 @@ def materialize_model_if_adapter(model_ref: str, tag: str, work_root: Path = Pat
     t0 = time.monotonic()
     chain = resolve_adapter_chain(ad_dir)
     base_id, deltas = _load_lora_deltas(chain)
-    base_dir = Path(base_id) if Path(base_id).is_dir() else Path(snapshot_download(base_id, token=os.environ.get("HF_TOKEN")))
+    base_dir = base_snapshot or Path(base_id)
+    if base_snapshot is None and not base_dir.is_dir():
+        base_dir = Path(snapshot_download(base_id, token=os.environ.get("HF_TOKEN")))
 
     out_dir = work_root / tag
     if out_dir.exists():

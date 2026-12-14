@@ -139,7 +139,8 @@ def rollout_jobs(prompts: list[dict], k_broken: int, k_clean: int) -> list[tuple
     jobs = []
     for row in prompts:
         count = int(row.get("k_override", k_clean if row.get("candidate_is_clean") else k_broken))
-        if count < 0:
-            raise ValueError("Negative rollout count")
-        jobs.extend((row, i) for i in range(count))
+        start = int(row.get("sample_idx_start", 0))
+        if count < 0 or start < 0:
+            raise ValueError("Negative rollout count or sample_idx_start")
+        jobs.extend((row, start + i) for i in range(count))
     return jobs

@@ -137,6 +137,8 @@ class SubmissionGenerationTest(unittest.TestCase):
             ):
                 server.return_value.poll.return_value = None
                 runpy.run_path(command[1], run_name="__main__")
+                if "base_snapshot" in self.settings:
+                    transformers.AutoTokenizer.from_pretrained.assert_called_once_with(str(self.settings["base_snapshot"]))
                 self.assertIn("triton", server.call_args.args[0])
                 server.return_value.terminate.assert_called_once()
             if corrupt:
@@ -151,6 +153,8 @@ class SubmissionGenerationTest(unittest.TestCase):
         return result
 
     def test_worker_contract(self):
+        self.settings["base_snapshot"] = self.python.parent.parent / "base"
+        self.settings["base_snapshot"].mkdir()
         rows = self._run()
         self.assertEqual(len(rows), 6)
         for i, r in enumerate(rows):

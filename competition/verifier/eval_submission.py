@@ -783,6 +783,18 @@ def compute_paired_delta(
     }
 
 
+def _read_local_parquet(root: Path, config: str):
+    """Read every numbered shard produced by the packager, in frozen order."""
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
+    shards = sorted((root / config).glob("test-*.parquet"))
+    expected = [f"test-{i:05d}-of-{len(shards):05d}.parquet" for i in range(len(shards))]
+    if not shards or [p.name for p in shards] != expected:
+        raise ValueError(f"Missing or inconsistent {config} Parquet shards in {root}")
+    for path in shards:
+        yield from pq.ParquetFile(path).read().to_pylist()
+
+
 def load_eval_bundle(
     *,
     local_dir: str | None,
@@ -829,10 +841,15 @@ def load_eval_bundle(
         return tasks, prompts, snapshots
 
     if hf_dataset:
-        from datasets import load_dataset
+        root = Path(hf_dataset)
+        if root.is_dir():
+            ds_tasks = _read_local_parquet(root, "tasks")
+            ds_prompts = _read_local_parquet(root, "prompts")
+        else:
+            from datasets import load_dataset  # noqa: PLC0415
 
-        ds_tasks = load_dataset(hf_dataset, "tasks", split="test")
-        ds_prompts = load_dataset(hf_dataset, "prompts", split="test")
+            ds_tasks = load_dataset(hf_dataset, "tasks", split="test")
+            ds_prompts = load_dataset(hf_dataset, "prompts", split="test")
         for row in ds_tasks:
             d = dict(row)
             sb = d.pop("snapshot_tar_gz", None)
@@ -1085,6 +1102,7 @@ def score_single_model(
     ban_call_token: bool = True,
     engine: str = "vllm",
     vllm_python: str | None = None,
+    base_snapshot: Path | None = None,
 ) -> dict[str, Any]:
     t_model_start = time.monotonic()
     if not seeds or len(seeds) != len(set(seeds)):
@@ -1104,7 +1122,7 @@ def score_single_model(
         "ban_call_token": ban_call_token,
     }
     if engine == "vllm":
-        all_gens = submission_generation.generate_vllm(**settings, vllm_python=vllm_python)
+        all_gens = submission_generation.generate_vllm(**settings, vllm_python=vllm_python, base_snapshot=base_snapshot)
         load_sec = None  # subprocess includes model startup in generation time
         gen_sec = round(time.monotonic() - t_model_start, 2)
     elif engine == "transformers":

@@ -512,10 +512,17 @@ def launch_main(args) -> None:
     # Strip heavy token_ids before uploading to CPU graders (we rejoin locally by prompt_idx + sample_idx!)
     slim_by_repo: dict[str, list[dict]] = {}
     needed_iids = set()
+    missing_iids = set()
+    expected_keys: set[tuple[int, int]] = set()
     for r in rollouts:
         iid = r["instance_id"]
         if iid not in tasks_by_id:
+            missing_iids.add(iid)
             continue
+        k = (int(r["prompt_idx"]), int(r["sample_idx"]))
+        if k in expected_keys:
+            raise ValueError(f"Duplicate rollout key in input: {k}")
+        expected_keys.add(k)
         needed_iids.add(iid)
         slim = {
             "prompt_idx": r["prompt_idx"],
@@ -530,6 +537,10 @@ def launch_main(args) -> None:
             "content": r.get("content") or "",
         }
         slim_by_repo.setdefault(r["repo"].lower(), []).append(slim)
+    if missing_iids:
+        raise ValueError(
+            f"Rollouts reference {len(missing_iids)} instance_ids absent from {args.tasks_jsonl}: {sorted(missing_iids)[:5]}"
+        )
 
     n_shards = min(args.n_shards, max(1, len(slim_by_repo)))
     shards: list[list[dict]] = [[] for _ in range(n_shards)]
@@ -580,7 +591,7 @@ def launch_main(args) -> None:
         for idx, jid in list(pending.items()):
             try:
                 st = getattr(getattr(api.inspect_job(job_id=jid, namespace="sidsri06"), "status", None), "stage", "")
-                if st in ("COMPLETED", "ERROR", "CANCELED", "FAILED"):
+                if st in ("COMPLETED", "ERROR", "CANCELED", "FAILED", "TIMEOUT"):
                     pending.pop(idx)
                     (done_ok if st == "COMPLETED" else done_err).append((idx, jid, st))
             except Exception:
@@ -590,26 +601,57 @@ def launch_main(args) -> None:
     dl_dir = stage_dir / "outputs"
     dl_dir.mkdir(exist_ok=True)
     graded = []
+    missing_shards: list[int] = []
     for idx in range(n_shards):
         lpath = dl_dir / f"out_shard_{idx}.jsonl"
         try:
             api.download_bucket_files(bucket_id=BUCKET_ID, files=[(f"{remote_prefix}/out_shard_{idx}.jsonl", str(lpath))])
-            for ln in lpath.read_text().splitlines():
-                if ln.strip():
-                    graded.append(json.loads(ln))
+            with lpath.open(encoding="utf-8") as fh:
+                for ln in fh:
+                    if ln.strip():
+                        graded.append(json.loads(ln))
         except Exception as e:
-            print(f"[WARN] grade shard {idx} missing: {e}", flush=True)
+            missing_shards.append(idx)
+            print(f"[ERROR] grade shard {idx} missing: {e}", flush=True)
 
-    out_p = Path(args.out_jsonl)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    with out_p.open("w") as f:
-        for r in graded:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    graded_keys = {(int(r["prompt_idx"]), int(r["sample_idx"])) for r in graded}
+    missing_keys = expected_keys - graded_keys
+    extra_keys = graded_keys - expected_keys
+    duplicate_graded = len(graded) != len(graded_keys)
 
     sc = Counter(r["outcome"] for r in graded)
     cw = sum(1 for r in graded if r.get("is_clean_view_witness"))
-    summary = {"total_graded": len(graded), "expected": len(rollouts), "clean_view_witnesses": cw, "outcomes": dict(sc), "done_err": done_err}
+    summary = {
+        "total_graded": len(graded),
+        "expected": len(expected_keys),
+        "clean_view_witnesses": cw,
+        "outcomes": dict(sc),
+        "done_err": done_err,
+        "missing_shards": missing_shards,
+        "missing_keys_count": len(missing_keys),
+        "extra_keys_count": len(extra_keys),
+        "duplicate_graded": duplicate_graded,
+        "complete": (not done_err and not missing_shards and not missing_keys and not extra_keys and not duplicate_graded),
+    }
+    out_p = Path(args.out_jsonl)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if not summary["complete"]:
+        # Write partial artifact under .partial.jsonl for diagnostics, NEVER silently overwrite final output!
+        partial_p = out_p.with_suffix(".partial.jsonl")
+        with partial_p.open("w") as f:
+            for r in graded:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        raise RuntimeError(
+            f"Fail-closed grading error for {args.run_tag}: done_err={len(done_err)}, missing_shards={missing_shards}, "
+            f"missing_keys={len(missing_keys)}, extra_keys={len(extra_keys)}, duplicate={duplicate_graded}. "
+            f"Partial rows saved to {partial_p}"
+        )
+
+    graded.sort(key=lambda r: (int(r["prompt_idx"]), int(r["sample_idx"])))
+    with out_p.open("w", encoding="utf-8") as f:
+        for r in graded:
+            f.write(json.dumps(r, ensure_ascii=True) + "\n")
     print(f"\n=== GRADING COMPLETE ({args.run_tag}) ===\n{json.dumps(summary, indent=2)}", flush=True)
 
 

@@ -23,7 +23,9 @@ Three conversational columns. A group is one **row**: put every completion of a 
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completions": [[{"role": "assistant", "content": "4"}], [{"role": "assistant", "content": "5"}]], "rewards": [1.0, -0.5]}
 ```
 
-- A singleton or exactly-tied group gets advantage 0 under every method, and so does any group whose IQR is 0 under `robust` (one success among seven failures).
+Optional group columns adjust the objective. `advantage_offsets` supplies one offset per completion, and `advantage_scale` multiplies every adjusted advantage in the group. After computing the group advantages, Halo applies `(advantage + offset) × scale`. Missing columns contribute zero offset or unit scale. The degenerate-group filter runs first. A group's `final_weight` overrides `final_channel_weight` for all its completions.
+
+- Before optional offsets, a singleton or exactly-tied group gets advantage 0 under every method, and so does any group whose IQR is 0 under `robust` (one success among seven failures).
 - A `completions`/`rewards` length mismatch, an empty tokenized prompt, or a non-finite reward raises, naming the row or group.
 - Strict templates (Qwen3.5) work: the script renders `prompt + completion` and strips the prompt.
 - A `tools_field` column is passed as `tools=`, and a `reasoning_effort_field` column as `reasoning_effort=`.
@@ -83,7 +85,11 @@ Each row carries the weight `w = 1/group_size`, and the loss divides by one deno
 | `grpo` | `w / Σ w`, over the row's mean token loss | completions of very different lengths, each counting alike |
 | `dr_grpo` | `w·T / (Σ w × max_completion_length)` | no length bias from the denominator; a `null` cap raises at init |
 
-- A group counts equally only approximately. The sampler deals a group's rows across steps, and each step divides by the weights of the rows it holds, so a group's share follows how many of its rows share a step. With group sizes 4 to 16, a simulation put the largest groups about 27% above the smallest at 8 rows per step and about 3% at 64.
+When the final weight exceeds 1, Halo weights tokens from the last `final_channel_marker` through the end of the completion. Earlier tokens and completions without the marker keep unit weight. This weights both the policy and KL terms. For `grpo`, the row mean divides by the sum of token weights, preserving the row's share of the step. For `dapo`, count weighted tokens in the step denominator. The `dr_grpo` denominator stays fixed. Pipeline parallelism uses a separate loss path that ignores the final-channel weights.
+
+With `group_paired: true`, the training sampler assigns whole groups to data-parallel ranks. It packs siblings into local windows of `per_device_train_batch_size × gradient_accumulation_steps` rows. Oversized groups and leftovers can cross step boundaries. Equalizing rank lengths or dropping a partial batch can trim a group. Evaluation keeps the original ordering.
+
+- With the default sampler, a group counts equally only approximately. The sampler deals a group's rows across steps, and each step divides by the weights of the rows it holds, so a group's share follows how many of its rows share a step. With group sizes 4 to 16, a simulation put the largest groups about 27% above the smallest at 8 rows per step and about 3% at 64.
 - `loss_type: bnpo` raises when the config is built, from a YAML, a CLI flag or Python, and names the two forms to choose from: `dapo`, the step-wide token mean, and `grpo`, every completion alike whatever its length.
 - A step whose rows hold no supervised token divides its zero `dapo` numerator by 1; a weighted token count below 1 is a real denominator.
 - Evaluation keeps per-batch normalization: each evaluation batch divides by its own rows, so `eval_loss` depends on `per_device_eval_batch_size` and is not the estimator the train loss is.

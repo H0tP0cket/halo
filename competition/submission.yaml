@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -28,13 +28,13 @@ track: "ft-gpt-oss"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["openrouter"]
+partner_tracks: ["white-circle", "nebius", "openrouter"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Patch Replay · executable regression tests for proposed Python fixes"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "We trained GPT-OSS to write a regression test for a single candidate patch. Offline GRPO groups sibling completions and emphasizes the final test when the same prompt elicited a catch and a valid miss."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -44,7 +44,8 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
+# We run this from a clean checkout on the public Halo image of the release base_commit is on (1.3.0 before the
+# branch moved to 1.3.1, 1.3.1 after), on a single node, and compare with what you
 # report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
 # time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
 # The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
@@ -54,10 +55,10 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python competition/verifier/release/eval.py --base-model unsloth/gpt-oss-20b-BF16 --trained-model sidsri06/halo-patch-replay-20b --dataset sidsri06/halo-patch-replay-eval --out /tmp/verifier-paired.json"
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "H200"
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -68,13 +69,13 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
+  metric: "Exact"
+  unit: "percent"
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
   value: null       # the same WITH it
   repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  seed: 42
+  conditions: "Planned paired evaluation with seeds 42, 43, 44, one clean and one broken candidate per issue, medium effort, 3072 output tokens, temperature 0.6, top-p 0.95. Final scores pending."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -102,15 +103,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "https://huggingface.co/sidsri06/halo-patch-replay-20b"
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "competition/verifier/release/train.yaml"
+  command: "python competition/verifier/release/train.py --output /data/halo-arm-c"
+  dataset: "https://huggingface.co/datasets/sidsri06/halo-patch-replay-train"
+  dataset_code: "competition/verifier/v5/build_prod_grpo_dataset.py"
+  generated_with: ["HF Jobs: unsloth/gpt-oss-20b-BF16", "Google Colab: unsloth/gpt-oss-20b-BF16", "Nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017", "Nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", "Nebius: zai-org/GLM-5.4", "Nebius: moonshotai/Kimi-K3.1-Pro", "Upstream traces: DeepSeek-V4-Flash-0731", "Upstream traces: MiniMax-M2.5", "Upstream traces: Qwen/Qwen3-Coder-480B-A35B-Instruct", "Upstream traces: Qwen3.5-122B-A10B", "Upstream traces: Qwen3.6-27B", "Upstream traces: Qwen3.8-27B"]
+  eval_command: "python competition/verifier/release/eval.py --model sidsri06/halo-patch-replay-20b --dataset sidsri06/halo-patch-replay-eval --out /tmp/verifier-result.json"
+  eval_data: "https://huggingface.co/datasets/sidsri06/halo-patch-replay-eval"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,7 +121,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "White Circle policies excluded 112 flagged wins before grouping. Nebius generated alternative patches. OpenRouter supplied semantic review retries and a separate teaching experiment. The fit used native student responses."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -149,18 +150,17 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://huggingface.co/openai/gpt-oss-20b", "https://huggingface.co/unsloth/gpt-oss-20b-BF16/tree/5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e", "https://huggingface.co/datasets/AweAI-Team/Scale-SWE", "https://huggingface.co/datasets/nebius/SWE-rebench", "https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories", "https://huggingface.co/datasets/nvidia/Open-SWE-Traces", "https://huggingface.co/datasets/nvidia/SWE-Zero-openhands-trajectories", "https://huggingface.co/datasets/whitecircle/swe-rebench-v2-clean-python-tasks"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/verifier/release/evidence/"]
+agents: [{"name": "Codex", "model": "GPT-6"}, {"name": "Claude Code", "model": "Claude Opus 5.5"}, {"name": "Antigravity CLI", "model": "Gemini 4 Neon"}]
+notes: "Private preparation. Arm C is provisional. Hub addresses are reserved in this draft only. No final measurement is claimed. The checkpoint uses the BF16 base specified in the training recipe."
+limitations: "Python issues with runnable offline tests. An incomplete test can miss a defect. A failed test can reject a valid patch. Development validation informed checkpoint selection."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra:
-  model: "openai/gpt-oss-20b"
+extra: {"model": "openai/gpt-oss-20b", "runtime_base": "unsloth/gpt-oss-20b-BF16", "model_revision": "5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e", "branch": "release-1213"}

@@ -70,6 +70,7 @@ def generate_vllm(
     thinking_token_budget: int | None,
     ban_call_token: bool,
     vllm_python: str | None = None,
+    base_snapshot: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Use the same renderer, sampling logic and raw token capture as the HF validation run."""
     validate_prompts(prompts)
@@ -118,6 +119,8 @@ def generate_vllm(
             "--top-p",
             str(top_p),
         ]
+        if base_snapshot is not None:
+            command.extend(["--base-snapshot", str(base_snapshot)])
         subprocess.run(command, env=env, check=True)
         with (root / "merged_rollouts.jsonl").open(encoding="utf-8") as source:
             rows = [json.loads(line) for line in source if line.strip()]

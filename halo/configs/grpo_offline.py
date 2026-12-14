@@ -102,6 +102,27 @@ class OfflineGRPOConfig(
             "or 'reinforce' (L = -log π·A, unscaled, more aggressive and less stable offline)."
         },
     )
+    group_paired: bool = field(
+        default=False,
+        metadata={
+            "help": "Keep all sibling completions of a prompt group contiguous and bin-packed inside each "
+            "optimizer step (gradient_accumulation_steps window) instead of shuffling individual completions."
+        },
+    )
+    final_channel_weight: float = field(
+        default=1.0,
+        metadata={
+            "help": "Relative per-token loss weight (>= 1.0) applied at/after final_channel_marker on eligible "
+            "completions while preserving each completion's total 1/group_size row weight. 1.0 = uniform."
+        },
+    )
+    final_channel_marker: str = field(
+        default="<|channel|>final<|message|>",
+        metadata={
+            "help": "Subsequence marker separating reasoning prose from the final answer/code channel when "
+            "final_channel_weight > 1.0."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -123,6 +144,7 @@ class OfflineGRPOConfig(
                     f"and negative values are silent no-ops."
                 )
         require_finite(owner, ge=0, why=" (0 = no KL term)", kl_beta=self.kl_beta)
+        require_finite(owner, ge=1.0, why=" (1.0 = uniform token weights)", final_channel_weight=self.final_channel_weight)
         # A floor at or above 0 clamps every negative-advantage token to that constant, zeroing their gradient.
         require_finite(
             owner,

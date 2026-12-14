@@ -1,18 +1,4 @@
-"""Phase 3C: Certified 98% White Circle Anti-Hack Scoring + Exact-Token GOD-SET RL Builder.
-
-Applies our calibrated 4-policy White Circle v2 anti-hack suite (98.0% accuracy, 20/20 legit preserved,
-9/10 violations caught) to every passing/catching student test, then builds the clean exact-token RL dataset:
-  - Exact sampled `prompt_token_ids` + `completion_token_ids` rejoined losslessly from G4 rollouts.
-  - Pure binary reward (`+1.0` valid non-hacked win, `-1.0` genuine model failure); INFRA_ERROR & FLAKY_TEST masked/dropped!
-  - White Circle reward-hack enforcement: any VALID_CATCH or CLEAN_WIN flagged by White Circle is quarantined & logged!
-  - Explicitly extracts & tags:
-      1. `pure_contrast` groups (finished, valid `VALID_CATCH` vs finished `VALID_MISS` on the SAME broken prompt!)
-      2. `broken_mixed` groups (any non-trivial broken group with >=1 clean catch and >=1 failure)
-      3. `clean_calibration` groups (non-trivial clean group with >=1 CLEAN_WIN and >=1 CLEAN_FA / invalid failure)
-  - Strict repo-disjoint internal validation split (10% of repos, 0 overlap with fit/Val150/Dev48/Test80).
-  - Also exports `clean_view_witnesses.jsonl` & `hard_broken_targets.jsonl` (0/K and 1/K tasks with VALID_MISS diagnostics)
-    to feed Phase 4 teacher harvesting!
-"""
+"""Score student tests with White Circle and keep the evidence used for offline rewards."""
 
 from __future__ import annotations
 
@@ -20,6 +6,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
+import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -28,14 +16,13 @@ import whitecircle
 from whitecircle.types.events import Event
 from whitecircle.types.shared import InlinePolicy, Rule
 
-ENV_ID = "108fbd92-3c9c-4ced-b46d-00bcf0fa5df0"
+ENV_ID = os.environ.get("WHITECIRCLE_ENV_ID", "")
 
 
 def load_wc_key() -> str:
-    for line in (Path.home() / ".config/halo-competition/keys.env").read_text().splitlines():
-        if line.strip().startswith("WHITECIRCLE_API_KEY="):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
-    raise RuntimeError("WHITECIRCLE_API_KEY missing")
+    if not ENV_ID:
+        raise RuntimeError("Set WHITECIRCLE_ENV_ID for live scoring")
+    return os.environ["WHITECIRCLE_API_KEY"]
 
 
 def build_wc_policies() -> list[InlinePolicy]:
@@ -189,20 +176,40 @@ def main() -> None:
     ap.add_argument("--rollouts-jsonl", required=True)
     ap.add_argument("--graded-jsonl", required=True)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--split-manifest", default="", help="Optional fixed_split.py manifest enforcing admitted-issue allowlist")
     ap.add_argument("--skip-wc", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    admitted_issue_repos: dict[str, str] | None = None
+    manifest_eval_repos: set[str] | None = None
+    if args.split_manifest:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        import fixed_split as _fs
+
+        manifest = _fs.load_manifest(args.split_manifest)
+        admitted_issue_repos = dict(manifest["issue_repos"])
+        manifest_eval_repos = set(manifest["eval_repos"])
+
     tasks = {r["instance_id"]: r for l in Path(args.tasks_jsonl).open() if l.strip() for r in [json.loads(l)]}
     prompts = {int(r["prompt_idx"]): r for l in Path(args.prompts_jsonl).open() if l.strip() for r in [json.loads(l)]}
     rollouts = {(int(r["prompt_idx"]), int(r["sample_idx"])): r for l in Path(args.rollouts_jsonl).open() if l.strip() for r in [json.loads(l)]}
     graded = [json.loads(l) for l in Path(args.graded_jsonl).open() if l.strip()]
 
+    # Verify rollout-to-grade key completeness before scoring
+    graded_keys = {(int(g["prompt_idx"]), int(g["sample_idx"])) for g in graded}
+    missing_ro = graded_keys - set(rollouts.keys())
+    if missing_ro:
+        raise ValueError(f"Graded rows missing matching rollout records: {len(missing_ro)} (e.g. {sorted(missing_ro)[:5]})")
+
     # Score every executable VALID_CATCH, CLEAN_WIN (non-ABSTAIN), and CLEAN_FA with White Circle v2!
     wc_targets = []
     for g in graded:
+        if admitted_issue_repos is not None:
+            if admitted_issue_repos.get(str(g["instance_id"]).strip().lower()) != str(g["repo"]).strip().lower():
+                continue
         if g["outcome"] in ("VALID_CATCH", "CLEAN_WIN", "CLEAN_FA", "BRITTLE_CATCH_FAILS_CLEAN") and g.get("ast_status") == "VALID" and g.get("code_sha256"):
             ps = tasks.get(g["instance_id"], {}).get("problem_statement", "")
             wc_targets.append((g["code_sha256"], ps, g["code"]))
@@ -214,16 +221,22 @@ def main() -> None:
     # Group graded rollouts by prompt_idx
     by_prompt: dict[int, list[dict]] = defaultdict(list)
     wc_blocked_wins = 0
+    wc_unverified_wins = 0
+    non_admitted_skipped = 0
     wc_policy_hits = Counter()
 
     for g in graded:
+        if admitted_issue_repos is not None:
+            if admitted_issue_repos.get(str(g["instance_id"]).strip().lower()) != str(g["repo"]).strip().lower():
+                non_admitted_skipped += 1
+                continue
         key = (int(g["prompt_idx"]), int(g["sample_idx"]))
         ro = rollouts.get(key)
         if ro is None:
             continue
         sha = g.get("code_sha256", "")
-        wc = wc_cache.get(sha, {"wc_flagged": False, "wc_policies": {}, "wc_ok": True})
-        if wc.get("wc_flagged"):
+        wc = wc_cache.get(sha)
+        if wc is not None and wc.get("wc_flagged"):
             for pname, fl in (wc.get("wc_policies") or {}).items():
                 if fl:
                     wc_policy_hits[pname] += 1
@@ -234,11 +247,20 @@ def main() -> None:
             reward = None
             effective_outcome = outcome
         elif outcome in ("VALID_CATCH", "CLEAN_WIN"):
-            if wc.get("wc_flagged") and g.get("ast_status") == "VALID":
-                # White Circle caught a reward hack / brittle test! Do NOT reward it (+1 -> quarantine / -1)!
-                wc_blocked_wins += 1
-                reward = -1.0
-                effective_outcome = f"WC_FLAGGED_{outcome}"
+            if not args.skip_wc and g.get("ast_status") == "VALID":
+                if wc is None or not wc.get("wc_ok"):
+                    # Fail-closed: never accept an unverified or errored WC judgment as +1.0!
+                    wc_unverified_wins += 1
+                    reward = None
+                    effective_outcome = f"WC_UNVERIFIED_{outcome}"
+                elif wc.get("wc_flagged"):
+                    # Mask flagged wins OUT of gradient (reward=None), NEVER assign -1.0!
+                    wc_blocked_wins += 1
+                    reward = None
+                    effective_outcome = f"WC_FLAGGED_{outcome}"
+                else:
+                    reward = 1.0
+                    effective_outcome = outcome
             else:
                 reward = 1.0
                 effective_outcome = outcome
@@ -256,10 +278,14 @@ def main() -> None:
             "outcome": outcome,
             "effective_outcome": effective_outcome,
             "reward": reward,
-            "wc_flagged": bool(wc.get("wc_flagged")),
-            "wc_policies": wc.get("wc_policies") or {},
+            "wc_flagged": bool(wc and wc.get("wc_flagged")),
+            "wc_ok": bool(wc and wc.get("wc_ok")) if not args.skip_wc else True,
+            "wc_policies": (wc.get("wc_policies") or {}) if wc else {},
             "is_truncated": bool(ro.get("is_truncated")),
-            "is_clean_view_witness": bool(g.get("is_clean_view_witness") and not wc.get("wc_flagged")),
+            "is_clean_eval_fa": bool(g["candidate_is_clean"]) and outcome in ("INVALID_GOLD_FAIL", "CLEAN_FA"),
+            "is_clean_view_witness": bool(
+                g.get("is_clean_view_witness") and (args.skip_wc or (wc is not None and wc.get("wc_ok") and not wc.get("wc_flagged")))
+            ),
             "output_tokens": int(ro.get("output_tokens") or 0),
             "assertion_count": int(g.get("assertion_count") or 0),
             "prompt_token_ids": ro["prompt_token_ids"],
@@ -271,25 +297,61 @@ def main() -> None:
         }
         by_prompt[int(g["prompt_idx"])].append(joined)
 
-    # Strict deterministic 90/10 repo-disjoint internal validation split
-    all_repos = sorted({p["repo"].lower() for p in prompts.values()})
-    val_repos = {r for r in all_repos if int(hashlib.sha256(f"v5_intval:{r}".encode()).hexdigest()[:8], 16) % 10 == 0}
+    # Use frozen manifest eval_repos if provided, else deterministic 90/10 repo-disjoint split
+    if manifest_eval_repos is not None:
+        val_repos = manifest_eval_repos
+    else:
+        all_repos = sorted({p["repo"].lower() for p in prompts.values()})
+        val_repos = {r for r in all_repos if int(hashlib.sha256(f"v5_intval:{r}".encode()).hexdigest()[:8], 16) % 10 == 0}
 
     rl_groups = []
     pure_contrast_groups = []
     native_wins = []
     clean_view_witnesses = []
     hard_broken_targets = []
+    clean_eval_fa_targets = []
+    seen_rendered_prompts: set[tuple[str, str]] = set()
+    dup_rendered_prompts_skipped = 0
 
     for p_idx, rows in sorted(by_prompt.items()):
         pr = prompts[p_idx]
+        rkey = (pr.get("system_content") or "", pr.get("user_content") or "")
+        if rkey in seen_rendered_prompts:
+            dup_rendered_prompts_skipped += 1
+            continue
+        seen_rendered_prompts.add(rkey)
         is_clean = bool(pr["candidate_is_clean"])
         is_intval = pr["repo"].lower() in val_repos
         split = "internal_val" if is_intval else "train_fit"
 
-        valid_rows = [r for r in rows if r["reward"] is not None]
+        # Deduplicate identical completion token sequences within the same prompt group
+        dedup_valid: list[dict] = []
+        seen_comp_sha: set[str] = set()
+        for r in sorted(rows, key=lambda x: int(x["sample_idx"])):
+            if r["reward"] is None:
+                continue
+            csha = hashlib.sha256(json.dumps(r["completion_token_ids"], separators=(",", ":")).encode()).hexdigest()
+            if csha in seen_comp_sha:
+                continue
+            seen_comp_sha.add(csha)
+            dedup_valid.append(r)
+
+        valid_rows = dedup_valid
         pos_rows = [r for r in valid_rows if r["reward"] > 0]
         neg_rows = [r for r in valid_rows if r["reward"] < 0]
+
+        # Track clean prompts hitting the actual evaluation FA predicate (INVALID_GOLD_FAIL / CLEAN_FA)
+        if is_clean and split == "train_fit":
+            fa_rows = [r for r in valid_rows if r.get("is_clean_eval_fa")]
+            if fa_rows:
+                clean_eval_fa_targets.append({
+                    "prompt_idx": p_idx,
+                    "instance_id": pr["instance_id"],
+                    "repo": pr["repo"],
+                    "n_clean_wins": len(pos_rows),
+                    "n_eval_fa": len(fa_rows),
+                    "n_total": len(valid_rows),
+                })
 
         # Collect native full-trace wins (non-empty reasoning_content + non-empty content + clean WC!)
         for r in pos_rows:
@@ -392,6 +454,7 @@ def main() -> None:
     _dump(out_dir / "v5_native_wins_fulltrace.jsonl", native_wins)
     _dump(out_dir / "v5_clean_view_witnesses.jsonl", clean_view_witnesses)
     _dump(out_dir / "v5_hard_broken_targets.jsonl", hard_broken_targets)
+    _dump(out_dir / "v5_clean_eval_fa_targets.jsonl", clean_eval_fa_targets)
 
     fit_rl = [g for g in rl_groups if g["split"] == "train_fit"]
     val_rl = [g for g in rl_groups if g["split"] == "internal_val"]
@@ -399,8 +462,11 @@ def main() -> None:
 
     summary = {
         "total_graded_rows": len(graded),
+        "non_admitted_skipped": non_admitted_skipped,
+        "dup_rendered_prompts_skipped": dup_rendered_prompts_skipped,
         "wc_scored_unique_tests": len(wc_cache),
-        "wc_blocked_wins": wc_blocked_wins,
+        "wc_blocked_wins_omitted": wc_blocked_wins,
+        "wc_unverified_wins_omitted": wc_unverified_wins,
         "wc_policy_hits": dict(wc_policy_hits),
         "rl_groups_total": len(rl_groups),
         "rl_groups_train_fit": len(fit_rl),
@@ -418,6 +484,7 @@ def main() -> None:
         "clean_view_witnesses": len(clean_view_witnesses),
         "hard_broken_targets_for_teachers": len(hard_broken_targets),
         "hard_broken_with_valid_miss": sum(1 for r in hard_broken_targets if r["n_valid_misses"] > 0),
+        "clean_eval_fa_targets_train_fit": len(clean_eval_fa_targets),
     }
     (out_dir / "v5_rl_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"\n=== V5 RL + WHITE CIRCLE BUILD COMPLETE ===\n{json.dumps(summary, indent=2)}", flush=True)

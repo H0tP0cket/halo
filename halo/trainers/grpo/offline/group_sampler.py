@@ -16,31 +16,155 @@ from halo.trainers.loop.dataloaders import resolve_data_seed
 logger = logging.getLogger(__name__)
 
 
+def _count_straddles(ordered_blocks: list[list[int]], step_size: int) -> int:
+    pos = 0
+    straddles = 0
+    for blk in ordered_blocks:
+        end = pos + len(blk)
+        if len(blk) <= step_size and (pos // step_size) != ((end - 1) // step_size):
+            straddles += 1
+        pos = end
+    return straddles
+
+
+def _pack_once(
+    by_sz_orig: dict[int, list[list[int]]],
+    oversized: list[list[int]],
+    step_size: int,
+    rng: random.Random | None,
+) -> tuple[int, int, list[int]]:
+    by_sz = {s: list(v) for s, v in by_sz_orig.items()}
+    if rng is not None:
+        for v in by_sz.values():
+            rng.shuffle(v)
+
+    full_bins_blocks: list[list[list[int]]] = []
+
+    def _find_exact_combo(target: int, max_sz: int, avail: dict[int, int]) -> list[int] | None:
+        if target == 0:
+            return []
+        for s in range(min(target, max_sz), 0, -1):
+            if avail.get(s, 0) > 0:
+                avail[s] -= 1
+                sub = _find_exact_combo(target - s, s, avail)
+                if sub is not None:
+                    return [s, *sub]
+                avail[s] += 1
+        return None
+
+    avail_counts = {s: len(v) for s, v in by_sz.items()}
+    while True:
+        sizes_present = [s for s, c in avail_counts.items() if c > 0]
+        if not sizes_present:
+            break
+        if rng is not None:
+            rng.shuffle(sizes_present)
+        found: list[int] | None = None
+        for lead in sizes_present:
+            avail_counts[lead] -= 1
+            sub = _find_exact_combo(step_size - lead, step_size - lead, avail_counts)
+            if sub is not None:
+                found = [lead, *sub]
+                break
+            avail_counts[lead] += 1
+        if found is None:
+            break
+        full_bins_blocks.append([by_sz[s].pop() for s in found])
+
+    if rng is not None:
+        rng.shuffle(full_bins_blocks)
+
+    leftovers = [blk for s in sorted(by_sz.keys(), reverse=True) for blk in by_sz[s]]
+    partial_bins: list[list[list[int]]] = []
+    for blk in leftovers:
+        placed = False
+        for b in partial_bins:
+            if sum(len(x) for x in b) + len(blk) <= step_size:
+                b.append(blk)
+                placed = True
+                break
+        if not placed:
+            partial_bins.append([blk])
+
+    ordered_blocks: list[list[int]] = [
+        *[blk for bin_blks in full_bins_blocks for blk in bin_blks],
+        *oversized,
+        *[blk for bin_blks in partial_bins for blk in bin_blks],
+    ]
+    n_straddles = _count_straddles(ordered_blocks, step_size)
+    flat = [idx for blk in ordered_blocks for idx in blk]
+    return n_straddles, len(partial_bins), flat
+
+
+def _pack_group_blocks(blocks: list[list[int]], step_size: int, rng: random.Random | None = None) -> list[int]:
+    """Bin-pack whole sibling groups into exact ``step_size`` windows so sibling completions share the
+    exact same optimizer step (gradient accumulation boundary) without straddling."""
+    if step_size <= 1:
+        return [idx for blk in blocks for idx in blk]
+    oversized: list[list[int]] = []
+    by_sz: dict[int, list[list[int]]] = defaultdict(list)
+    for blk in blocks:
+        if len(blk) >= step_size:
+            oversized.append(blk)
+        else:
+            by_sz[len(blk)].append(blk)
+
+    best: tuple[int, int, list[int]] | None = None
+    n_tries = 24 if rng is not None else 1
+    for _ in range(n_tries):
+        cand = _pack_once(by_sz, oversized, step_size, rng)
+        if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+            best = cand
+            if best[0] == 0:
+                break
+    assert best is not None
+    return best[2]
+
+
 class MultiGroupSampler(Sampler):
     """Cut contiguously across DP ranks, then shuffled with a rank-independent seed. A group may straddle ranks:
     advantages are precomputed and the ``1/group_size`` weight rides each row. :class:`GroupedLoaderMixin` equalizes
-    per-rank counts."""
+    per-rank counts. When ``group_paired=True``, whole groups stay intact across DP sharding and are bin-packed into
+    ``step_size`` windows so sibling completions share the same optimizer update."""
 
-    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0):
+    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0, *, group_paired: bool = False, step_size: int = 1):
         self.shuffle = shuffle
         # Rank-independent seed: the ranks sharing one DP slice (TP/ETP/CP siblings, a pipeline chain) must
         # iterate it in identical order.
         self.seed = seed
         self._epoch = 0
+        self.group_paired = bool(group_paired)
+        self.step_size = max(1, int(step_size))
         groups = defaultdict(list)
         for idx, gid in enumerate(group_ids):
             groups[gid].append(idx)
-        indices = [idx for group in groups.values() for idx in group]
-        if world_size > 1:
-            per_rank, remainder = divmod(len(indices), world_size)
-            start = rank * per_rank + min(rank, remainder)
-            indices = indices[start : start + per_rank + (1 if rank < remainder else 0)]
-        if shuffle:
-            random.Random(seed).shuffle(indices)
+        blocks = list(groups.values())
+        if self.group_paired:
+            if world_size > 1:
+                per_rank, remainder = divmod(len(blocks), world_size)
+                start = rank * per_rank + min(rank, remainder)
+                blocks = blocks[start : start + per_rank + (1 if rank < remainder else 0)]
+            self._group_blocks = blocks
+            if shuffle:
+                rng = random.Random(seed)
+                shuffled = [list(b) for b in blocks]
+                rng.shuffle(shuffled)
+                indices = _pack_group_blocks(shuffled, self.step_size, rng)
+            else:
+                indices = [idx for blk in blocks for idx in blk]
+        else:
+            self._group_blocks = None
+            indices = [idx for group in blocks for idx in group]
+            if world_size > 1:
+                per_rank, remainder = divmod(len(indices), world_size)
+                start = rank * per_rank + min(rank, remainder)
+                indices = indices[start : start + per_rank + (1 if rank < remainder else 0)]
+            if shuffle:
+                random.Random(seed).shuffle(indices)
         self.indices_sequence = indices
         if is_global_main_process():
             logger.info(
-                f"MultiGroupSampler (rank {rank}): "
+                f"MultiGroupSampler (rank {rank}, group_paired={self.group_paired}, step_size={self.step_size}): "
                 f"Created sequence of {len(self.indices_sequence)} indices from {len(groups)} groups"
             )
 
@@ -48,6 +172,16 @@ class MultiGroupSampler(Sampler):
         self._epoch = epoch
 
     def __iter__(self):
+        if self.group_paired and self._group_blocks is not None:
+            if self.shuffle:
+                rng = random.Random(self.seed + self._epoch + 1)
+                shuffled = [list(b) for b in self._group_blocks]
+                rng.shuffle(shuffled)
+                indices = _pack_group_blocks(shuffled, self.step_size, rng)
+            else:
+                indices = [idx for blk in self._group_blocks for idx in blk]
+            # Respect world-level equalization truncation if GroupedLoaderMixin trimmed indices_sequence.
+            return iter(indices[: len(self.indices_sequence)])
         indices = self.indices_sequence.copy()
         if self.shuffle:
             # +1 offset so epoch 0 differs from the init shuffle.
@@ -119,12 +253,16 @@ class GroupedLoaderMixin:
         """COLLECTIVE when the world has peers. Batch count equalized to the world minimum, else faster ranks exit and
         block the next all-reduce. The sampler already shards, so accelerate places devices only."""
         dp_size, dp_rank = self.dp_shard_geometry()
+        group_paired = bool(getattr(self.args, "group_paired", False)) and shuffle
+        grad_accum = max(1, int(getattr(self.args, "gradient_accumulation_steps", 1)))
         sampler = MultiGroupSampler(
             group_ids=group_ids,
             rank=dp_rank,
             world_size=dp_size,
             shuffle=shuffle,
             seed=resolve_data_seed(self.args) if shuffle else 0,
+            group_paired=group_paired,
+            step_size=batch_size * grad_accum if group_paired else 1,
         )
         if get_global_world_size() > 1:
             # compute_loss gathers every batch: a rank with an extra batch blocks its peers.

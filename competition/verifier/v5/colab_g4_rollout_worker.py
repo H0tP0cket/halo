@@ -119,6 +119,118 @@ def post_completion(base_url: str, body: dict[str, Any], timeout_s: int = 600) -
     raise RuntimeError("unreachable")
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download_bucket_dir_verified(api: Any, bucket_id: str, remote_dir: str, local_dir: Path) -> list[dict[str, Any]]:
+    prefix = remote_dir.rstrip("/") + "/"
+    entries = [e for e in api.list_bucket_tree(bucket_id=bucket_id, prefix=prefix, recursive=True) if getattr(e, "type", "") == "file"]
+    if not entries:
+        raise FileNotFoundError(f"No files found in bucket {bucket_id} under {prefix}")
+    dl = []
+    for e in entries:
+        rel = e.path[len(prefix):]
+        dst = local_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dl.append((e.path, str(dst)))
+    api.download_bucket_files(bucket_id=bucket_id, files=dl)
+    receipt = []
+    for e, (_, lp) in zip(entries, dl, strict=True):
+        p = Path(lp)
+        receipt.append({"remote": e.path, "size": p.stat().st_size, "sha256": _sha256_file(p)})
+    return receipt
+
+
+def _download_adapter_tree(api: Any, bucket_id: str, vol_path: str) -> list[str]:
+    """Download a /vol/adapters/... directory and any parent_adapter_chain.json ancestors, returning ordered chain."""
+    norm = vol_path if vol_path.startswith("/vol/") else ("/vol/" + vol_path.lstrip("/"))
+    remote_rel = norm[len("/vol/"):].strip("/")
+    local_dir = Path(norm)
+    receipt_p = local_dir / ".download_verified.json"
+    if not (receipt_p.is_file() and (local_dir / "adapter_config.json").is_file()):
+        if local_dir.exists():
+            shutil.rmtree(local_dir)
+        local_dir.mkdir(parents=True, exist_ok=True)
+        rec = _download_bucket_dir_verified(api, bucket_id, remote_rel, local_dir)
+        receipt_p.write_text(json.dumps({"remote_rel": remote_rel, "files": rec}, indent=2) + "\n", encoding="utf-8")
+    chain: list[str] = []
+    chain_f = local_dir / "parent_adapter_chain.json"
+    if chain_f.is_file():
+        for anc in json.loads(chain_f.read_text(encoding="utf-8")):
+            if isinstance(anc, str) and anc.strip():
+                for item in _download_adapter_tree(api, bucket_id, anc):
+                    if item not in chain:
+                        chain.append(item)
+    if str(local_dir) not in chain:
+        chain.append(str(local_dir))
+    return chain
+
+
+def _resolve_served_model(api: Any, bucket_id: str, model_id: str, work: Path) -> tuple[str, dict[str, Any]]:
+    """Resolve HF repo, bucket:<prefix>, or adapter:<vol_or_bucket_path> into a collision-free local/HF model path."""
+    cache_root = Path("/content/v5_models")
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    if model_id.startswith("bucket:"):
+        bpath = model_id[len("bucket:"):].strip("/")
+        key = hashlib.sha256(f"bucket:{bucket_id}/{bpath}".encode()).hexdigest()[:12]
+        local_m = cache_root / f"bucket_{key}"
+        receipt_p = local_m / ".download_verified.json"
+        if receipt_p.is_file():
+            meta = json.loads(receipt_p.read_text(encoding="utf-8"))
+            if meta.get("bpath") == bpath and all((local_m / Path(f["remote"]).relative_to(bpath)).is_file() for f in meta.get("files", [])):
+                print(f"[MODEL CACHE HIT] {model_id} -> {local_m}", flush=True)
+                return str(local_m), {"model_id": model_id, "cache_key": key, "provenance_sha256": meta["provenance_sha256"]}
+        if local_m.exists():
+            shutil.rmtree(local_m)
+        local_m.mkdir(parents=True, exist_ok=True)
+        files_rec = _download_bucket_dir_verified(api, bucket_id, bpath, local_m)
+        prov_sha = hashlib.sha256(json.dumps(files_rec, sort_keys=True).encode()).hexdigest()
+        receipt_p.write_text(json.dumps({"bpath": bpath, "provenance_sha256": prov_sha, "files": files_rec}, indent=2) + "\n", encoding="utf-8")
+        return str(local_m), {"model_id": model_id, "cache_key": key, "provenance_sha256": prov_sha}
+
+    if model_id.startswith("adapter:") or model_id.startswith("/vol/adapters/"):
+        raw_ref = model_id[len("adapter:"):] if model_id.startswith("adapter:") else model_id
+        chain = _download_adapter_tree(api, bucket_id, raw_ref)
+        chain_hashes = []
+        for cdir in chain:
+            cp = Path(cdir)
+            chain_hashes.append({
+                "path": cdir,
+                "config_sha256": _sha256_file(cp / "adapter_config.json"),
+                "weights_sha256": _sha256_file(cp / "adapter_model.safetensors"),
+            })
+        prov_sha = hashlib.sha256(json.dumps(chain_hashes, sort_keys=True).encode()).hexdigest()
+        merged_dir = cache_root / f"merged_{prov_sha[:12]}"
+        merge_rcpt = merged_dir / ".merge_verified.json"
+        if merge_rcpt.is_file():
+            meta = json.loads(merge_rcpt.read_text(encoding="utf-8"))
+            if meta.get("provenance_sha256") == prov_sha and (merged_dir / "config.json").is_file():
+                print(f"[MERGED CACHE HIT] {model_id} ({prov_sha[:12]}) -> {merged_dir}", flush=True)
+                return str(merged_dir), {"model_id": model_id, "adapter_chain": chain_hashes, "provenance_sha256": prov_sha}
+        if merged_dir.exists():
+            shutil.rmtree(merged_dir)
+        helper_p = work / "peft_merge_fast.py"
+        if not helper_p.is_file():
+            api.download_bucket_files(bucket_id=bucket_id, files=[("v5_eval_assets/peft_merge_fast.py", str(helper_p))])
+        sys.path.insert(0, str(work))
+        import peft_merge_fast  # type: ignore
+
+        print(f"[MERGE] Merging {len(chain)} adapter(s) -> {merged_dir} (prov={prov_sha[:12]})...", flush=True)
+        out_path, did_merge = peft_merge_fast.materialize_model_if_adapter(chain[-1], f"merged_{prov_sha[:12]}", work_root=cache_root)
+        if not did_merge:
+            raise RuntimeError(f"Expected PEFT adapter merge for {chain[-1]}, got did_merge=False")
+        merge_rcpt.write_text(json.dumps({"adapter_chain": chain_hashes, "provenance_sha256": prov_sha}, indent=2) + "\n", encoding="utf-8")
+        return out_path, {"model_id": model_id, "adapter_chain": chain_hashes, "provenance_sha256": prov_sha}
+
+    return model_id, {"model_id": model_id, "provenance_sha256": hashlib.sha256(model_id.encode()).hexdigest()}
+
+
 def main() -> None:
     t0 = time.time()
     bucket_id = os.environ.get("V5_BUCKET_ID", "sidsri06/halo-runs")
@@ -151,7 +263,8 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     api = HfApi(token=hf_token)
-    work = Path(f"/content/v5_shard_{shard_idx}")
+    run_key = hashlib.sha256(f"{remote_prefix}|{model_id}|{shard_idx}".encode()).hexdigest()[:10]
+    work = Path(f"/content/v5_shard_{shard_idx}_{run_key}")
     work.mkdir(parents=True, exist_ok=True)
     in_local = work / f"prompts_shard_{shard_idx}.jsonl"
     tpl_local = work / "gpt-oss-harmony-verifier.jinja"
@@ -171,30 +284,21 @@ def main() -> None:
     existing_rows: list[dict[str, Any]] = []
     try:
         api.download_bucket_files(bucket_id=bucket_id, files=[(remote_out, str(out_local))])
-        for ln in out_local.read_text().splitlines():
-            if ln.strip():
-                r = json.loads(ln)
-                existing_rows.append(r)
-                done_keys.add((int(r["prompt_idx"]), int(r["sample_idx"])))
+        with out_local.open(encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    r = json.loads(ln)
+                    existing_rows.append(r)
+                    done_keys.add((int(r["prompt_idx"]), int(r["sample_idx"])))
         print(f"[G4 shard={shard_idx}] RESUMED {len(existing_rows)} completed rollouts from bucket!", flush=True)
     except Exception:
         pass
 
-    items = [json.loads(ln) for ln in in_local.read_text().splitlines() if ln.strip()]
+    with in_local.open(encoding="utf-8") as fh:
+        items = [json.loads(ln) for ln in fh if ln.strip()]
 
-    # Support bucket-hosted checkpoints (model_id starting with "bucket:")
-    served_model = model_id
-    if model_id.startswith("bucket:"):
-        bpath = model_id[len("bucket:"):]
-        local_m = Path("/content/v5_model")
-        if not local_m.exists():
-            local_m.mkdir(parents=True, exist_ok=True)
-            files = [f.path for f in api.list_bucket_tree(bucket_id=bucket_id, prefix=bpath, recursive=True) if f.type == "file"]
-            dl = [(fp, str(local_m / Path(fp).relative_to(bpath))) for fp in files]
-            for _, lp in dl:
-                Path(lp).parent.mkdir(parents=True, exist_ok=True)
-            api.download_bucket_files(bucket_id=bucket_id, files=dl)
-        served_model = str(local_m)
+    served_model, model_prov = _resolve_served_model(api, bucket_id, model_id, work)
+    print(f"[G4 shard={shard_idx}] Serving model={served_model} prov={model_prov.get('provenance_sha256','')[:12]}", flush=True)
 
     # Render exact prompt_token_ids using pinned Harmony template
     tok = AutoTokenizer.from_pretrained(served_model if Path(served_model).is_dir() else "unsloth/gpt-oss-20b-BF16")
@@ -210,8 +314,10 @@ def main() -> None:
     for it in items:
         txt = render_verifier_prompt(tok, it["system_content"], it["user_content"], reasoning_effort="medium")
         pids = tok.encode(txt, add_special_tokens=False)
-        k_for_item = int(it.get("k_samples") or (k_clean if it.get("candidate_is_clean") else k_broken))
-        for s_idx in range(k_for_item):
+        k_for_item = int(it.get("k_override", it.get("k_samples", k_clean if it.get("candidate_is_clean") else k_broken)))
+        s_start = int(it.get("sample_idx_start", 0))
+        for i in range(k_for_item):
+            s_idx = s_start + i
             if (int(it["prompt_idx"]), s_idx) not in done_keys:
                 jobs.append((it, pids, s_idx))
 
@@ -256,7 +362,7 @@ def main() -> None:
         def _gen_one(job: tuple[dict[str, Any], list[int], int]) -> dict[str, Any]:
             it, pids, s_idx = job
             p_idx = int(it["prompt_idx"])
-            seed_val = base_seed + s_idx
+            seed_val = base_seed + p_idx * 100 + s_idx
             body = {
                 "model": served_model,
                 "prompt": pids,
@@ -280,6 +386,7 @@ def main() -> None:
                 "sample_idx": s_idx,
                 "seed": seed_val,
                 "model": model_id,
+                "model_provenance_sha256": model_prov.get("provenance_sha256", ""),
                 "instance_id": str(it["instance_id"]),
                 "repo": str(it["repo"]),
                 "arm": str(it.get("arm", "pre_plus_diff")),
@@ -299,9 +406,9 @@ def main() -> None:
 
         def _flush_checkpoint():
             tmp = out_local.with_suffix(".tmp.jsonl")
-            with tmp.open("w") as f:
+            with tmp.open("w", encoding="utf-8") as f:
                 for r in all_rows:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    f.write(json.dumps(r, ensure_ascii=True) + "\n")
             tmp.replace(out_local)
             api.batch_bucket_files(bucket_id=bucket_id, add=[(str(out_local), remote_out)])
 

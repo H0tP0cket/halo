@@ -1,0 +1,9 @@
+{
+  "scripts/training/grpo/offline.py": "232797740087a9dead3f111e243f7b8589c98195b3fc559ffd69fa26a178fcca",
+  "halo/data/pipeline/prompt_completion.py": "07024bb666f81dfe56fedf26a50f25eb18f45bbaeba7c0fed6be0fa30f6e476d",
+  "halo/configs/grpo_offline.py": "e9ca14822ce806e98a0185b73608382481250509b406cac411e76dc784dc0fd7",
+  "halo/trainers/grpo/offline/group_sampler.py": "651c7efcafb56604a4510dceecde288c014b4db4399f083601ccb65f137a6c2b",
+  "halo/trainers/grpo/offline/group_rows.py": "f8df24533e1ac3ca2e4cc1e1b7954c473c5e9c0e79e426215f40037fc0c9dfb3",
+  "halo/data/collators/offline_grpo.py": "d8eb338f69170ca6fd2af07e64a49fb52961acd28d2710b635ed7d94b0b5daf4",
+  "halo/trainers/grpo/offline/trainer.py": "22f604acfb26223dc20fedb9b84336f1bd94db3af86a842473cec07b60ed8eec"
+}

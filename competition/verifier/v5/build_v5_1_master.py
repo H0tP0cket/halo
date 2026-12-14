@@ -18,8 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fixed_split
 
 
 ROOT = Path.home() / ".halo_verifier_runs/v5_run"
@@ -32,6 +36,60 @@ QUARANTINE_IIDS = {
     "python-cmd2__cmd2-987",
 }
 QUARANTINE_REPOS = {"sensein/cmixf"}
+
+# Explicit OSI-approved SPDX / GitHub license strings verified in local metadata.
+# Empty/unknown/ambiguous entries stay `is_osi = False` until independently verified.
+OSI_LICENSE_ALLOWLIST = {
+    "mit",
+    "mit license",
+    "apache-2.0",
+    "apache license 2.0",
+    "apache license 2.0 or mit license",
+    "bsd-2-clause",
+    "bsd-2 license",
+    "bsd 2-clause license",
+    'bsd 2-clause "simplified" license',
+    "bsd-3-clause",
+    'bsd 3-clause "new" or "revised" license',
+    "bsd license",
+    "isc",
+    "isc license",
+    "mpl-2.0",
+    "mozilla public license 2.0",
+    "gpl-2.0",
+    "gpl-3.0",
+    "lgpl-2.1",
+    "lgpl-3.0",
+    "psf-2.0",
+    "python software foundation license",
+    "zpl-2.1",
+    "zope public license 2.1",
+    "zlib",
+    "zlib license",
+    "epl-1.0",
+    "epl-2.0",
+    "artistic-2.0",
+    "unlicense",
+    "0bsd",
+    "bsl-1.0",
+    "bsd-3-clause-clear",
+    "gpl-2.0-only",
+    "gpl-3.0-only",
+    "gpl-2.0-or-later",
+    "gpl-3.0-or-later",
+    "lgpl-2.1-only",
+    "lgpl-3.0-only",
+    "lgpl-2.1-or-later",
+    "lgpl-3.0-or-later",
+    "agpl-3.0",
+    "agpl-3.0-only",
+    "agpl-3.0-or-later",
+}
+
+
+def _is_osi_license(name: str) -> bool:
+    s = str(name or "").strip().casefold()
+    return bool(s) and s in OSI_LICENSE_ALLOWLIST
 
 
 def _load_protected_repos() -> set[str]:
@@ -74,7 +132,7 @@ def main() -> None:
     sp = json.loads(SPLIT_JSON.read_text(encoding="utf-8"))
     eval_repos = {r.lower() for r in sp["eval_repos"]}
 
-    # Load missing-controls P2P upgrades
+    # Load missing-controls P2P upgrades (missing_controls_rechecked.jsonl stores them under `p2p_gold_anchored`)
     recheck_p2p: dict[str, list[str]] = {}
     rc_p = ROOT / "recovery_v5_1/missing_controls_rechecked.jsonl"
     if rc_p.is_file():
@@ -82,11 +140,24 @@ def main() -> None:
             if not ln.strip():
                 continue
             r = json.loads(ln)
-            if r.get("status") == "VERIFIED_MECH_2X" and r.get("p2p"):
-                recheck_p2p[r["instance_id"]] = list(r["p2p"])
+            p2p_vals = r.get("p2p_gold_anchored") or r.get("p2p") or []
+            if r.get("status") == "VERIFIED_MECH_2X" and p2p_vals:
+                recheck_p2p[r["instance_id"]] = list(p2p_vals)
+
+    # Load cached verified GitHub repo licenses (from gh api + pinned commit LICENSE/setup.py checks)
+    lic_map: dict[str, str] = {}
+    gh_lic_p = ROOT / "recovery_v5_1/github_repo_licenses.json"
+    if gh_lic_p.is_file():
+        for repo_k, info in json.loads(gh_lic_p.read_text(encoding="utf-8")).items():
+            spdx = str(info.get("spdx_id") or "").strip()
+            name = str(info.get("name") or "").strip()
+            val = spdx if spdx and spdx.casefold() not in ("noassertion", "none") else (
+                name if name and name.casefold() not in ("other", "none", "noassertion") else ""
+            )
+            if val:
+                lic_map[repo_k.lower()] = val
 
     # Load upstream license lookup from candidate inventory files if present
-    lic_map: dict[str, str] = {}
     for cand_f in (
         ROOT / "candidates_2patch_all.jsonl",
         Path.home() / ".halo_verifier_runs/splits_v4/train_tasks_v4_3.jsonl",
@@ -140,7 +211,11 @@ def main() -> None:
                 back = lic_map.get(iid) or lic_map.get(rk) or ""
                 if back:
                     r2["license_name"] = back
+                    lic = back
                     stats["license_backfilled"] += 1
+            r2["is_osi"] = _is_osi_license(lic)
+            if r2["is_osi"]:
+                stats["is_osi_true"] += 1
             r2["v5_1_origin"] = src_tag
             r2["v5_1_split"] = "eval" if rk in eval_repos else "train"
             merged.append(r2)
@@ -152,32 +227,42 @@ def main() -> None:
     out_master = ROOT / "primary_certified_v5_1.jsonl"
     with out_master.open("w", encoding="utf-8") as f:
         for r in merged:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(json.dumps(r, ensure_ascii=True) + "\n")
 
-    # Build frozen v5.1 split manifest (preserving exact eval_repos + protected_repos!)
+    # Build valid fixed_split.py manifest (preserving exact eval_repos + protected_repos!)
     new_tr_repos = sorted({r["repo"].lower() for r in merged if r["v5_1_split"] == "train"})
+    new_ev_repos = sorted({r["repo"].lower() for r in merged if r["v5_1_split"] == "eval"})
+    assert new_ev_repos == sorted(eval_repos), f"eval_repos mismatch: {len(new_ev_repos)} vs {len(eval_repos)}"
+    issue_repos = {r["instance_id"].strip().lower(): r["repo"].strip().lower() for r in merged}
+    ancestor_fit_repos = sorted({str(x).strip().lower() for x in (sp.get("ancestor_fit_repos") or []) if str(x).strip()})
     v5_1_split = {
+        "version": 1,
+        "seed": int(sp.get("seed", 42)),
+        "eval_frac": float(sp.get("eval_frac", 0.08)),
         "train_repos": new_tr_repos,
-        "eval_repos": sorted(eval_repos),
+        "eval_repos": new_ev_repos,
         "protected_repos": sorted(prot_repos),
+        "ancestor_fit_repos": ancestor_fit_repos,
+        "issue_repos": issue_repos,
         "quarantined_iids": sorted(QUARANTINE_IIDS),
         "quarantined_repos": sorted(QUARANTINE_REPOS),
     }
+    v5_1_split["sha256"] = fixed_split._digest(v5_1_split)
+    fixed_split._validate(v5_1_split)
     split_out = ROOT / "wave2_gates/v5_1_split.json"
     split_out.write_text(json.dumps(v5_1_split, indent=2) + "\n", encoding="utf-8")
 
-    # Build Gate 4b verdict-free behavioral-hint SDPG dataset (matched 1:1 to Arm C!)
+    # Build Gate 4b verdict-free behavioral-hint SDPG dataset strictly from admitted non-quarantined pairs!
     pair_by_iid = {r["instance_id"]: r for r in merged}
-    # Fallback lookup from primary_certified_v5 for any eval/quarantined row still in Arm C's 230 set
-    for ln in (ROOT / "primary_certified_v5.jsonl").open():
-        if ln.strip():
-            d = json.loads(ln)
-            pair_by_iid.setdefault(d["instance_id"], d)
-
     arm_c = [json.loads(l) for l in (ROOT / "stage1_arms/arm_c_sft_native.jsonl").open() if l.strip()]
     sdpg_out_rows = []
+    sdpg_quarantined_dropped = 0
     for r in arm_c:
-        p = pair_by_iid[r["instance_id"]]
+        iid = r["instance_id"]
+        if iid not in pair_by_iid:
+            sdpg_quarantined_dropped += 1
+            continue
+        p = pair_by_iid[iid]
         r2 = dict(r)
         r2["hint"] = _behavioral_hint_no_verdict(p)
         assert "Candidate patch is" not in r2["hint"]
@@ -190,24 +275,72 @@ def main() -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     sha = hashlib.sha256(sdpg_p.read_bytes()).hexdigest()
     (ROOT / "wave2_gates/arm_sdpg_behav_clean_admission.json").write_text(
-        json.dumps({"admission": "verified", "dataset_sha256": sha, "rows": len(sdpg_out_rows)}, indent=2) + "\n",
+        json.dumps(
+            {
+                "admission": "verified",
+                "dataset_sha256": sha,
+                "rows": len(sdpg_out_rows),
+                "quarantined_dropped": sdpg_quarantined_dropped,
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
+    # Deduplicate rendered prompts in v5_1_train_prompts_all.jsonl if present (keeping original prompt_idx!)
+    prompts_p = ROOT / "v5_1_train_prompts_all.jsonl"
+    prompts_dedup_dropped: list[dict] = []
+    prompts_distinct_count = 0
+    if prompts_p.is_file():
+        admitted_train_iids = {r["instance_id"] for r in merged if r["v5_1_split"] == "train"}
+        raw_prs = [json.loads(l) for l in prompts_p.open() if l.strip()]
+        seen_rendered: dict[tuple[str, str], int] = {}
+        dedup_prs: list[dict] = []
+        for pr in raw_prs:
+            if pr["instance_id"] not in admitted_train_iids:
+                prompts_dedup_dropped.append({"prompt_idx": pr["prompt_idx"], "instance_id": pr["instance_id"], "reason": "not_admitted_train"})
+                continue
+            rkey = (pr.get("system_content") or "", pr.get("user_content") or "")
+            if rkey in seen_rendered:
+                prompts_dedup_dropped.append(
+                    {
+                        "prompt_idx": pr["prompt_idx"],
+                        "instance_id": pr["instance_id"],
+                        "candidate_is_clean": bool(pr.get("candidate_is_clean")),
+                        "duplicate_of_prompt_idx": seen_rendered[rkey],
+                        "reason": "duplicate_rendered_input",
+                    }
+                )
+                continue
+            seen_rendered[rkey] = int(pr["prompt_idx"])
+            dedup_prs.append(pr)
+        with prompts_p.open("w", encoding="utf-8") as f:
+            for pr in dedup_prs:
+                f.write(json.dumps(pr, ensure_ascii=False) + "\n")
+        prompts_distinct_count = len(dedup_prs)
+
+    missing_p2p_train = sum(1 for r in merged if r["v5_1_split"] == "train" and not r.get("p2p"))
     summary = {
         "master_v5_1_path": str(out_master),
         "total_admitted": len(merged),
         "train_pairs": stats["admitted_train"],
         "train_repos": len(new_tr_repos),
         "eval_pairs": stats["admitted_eval"],
-        "eval_repos": len(eval_repos),
+        "eval_repos": len(new_ev_repos),
         "oh_train_pairs": stats["oh_train"],
         "p2p_upgraded": stats["p2p_upgraded"],
+        "missing_p2p_train": missing_p2p_train,
         "license_backfilled": stats["license_backfilled"],
+        "is_osi_true": stats["is_osi_true"],
         "quarantined": stats["quarantined"],
         "protected_excluded": stats["protected_excluded"],
+        "split_manifest_sha256": v5_1_split["sha256"],
         "gate4b_sdpg_rows": len(sdpg_out_rows),
-        "gate4b_avg_hint_chars": round(sum(len(r["hint"]) for r in sdpg_out_rows) / len(sdpg_out_rows), 1),
+        "gate4b_sdpg_quarantined_dropped": sdpg_quarantined_dropped,
+        "gate4b_avg_hint_chars": round(sum(len(r["hint"]) for r in sdpg_out_rows) / max(1, len(sdpg_out_rows)), 1),
+        "v5_1_train_prompts_distinct": prompts_distinct_count,
+        "v5_1_train_prompts_dropped": prompts_dedup_dropped,
     }
     (ROOT / "wave2_gates/v5_1_build_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))

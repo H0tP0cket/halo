@@ -14,6 +14,22 @@ logger = info_logger(__name__)
 
 # Raw reference scores align with completion tokens, independent of the scoring parallelism.
 REF_PER_TOKEN_LOGPS_COLUMN = "ref_per_token_logps"
+COMPLETION_TOKEN_WEIGHTS_COLUMN = "completion_token_weights"
+
+
+def _has_token_weight_rows(features: list[dict[str, Any]]) -> bool:
+    if not features:
+        return False
+    has_weights = COMPLETION_TOKEN_WEIGHTS_COLUMN in features[0]
+    for row in features:
+        if (COMPLETION_TOKEN_WEIGHTS_COLUMN in row) != has_weights:
+            raise ValueError("Offline GRPO cannot mix rows with and without completion_token_weights")
+        if has_weights and len(row[COMPLETION_TOKEN_WEIGHTS_COLUMN]) != len(row["completion_input_ids"]):
+            raise ValueError(
+                f"{COMPLETION_TOKEN_WEIGHTS_COLUMN} length {len(row[COMPLETION_TOKEN_WEIGHTS_COLUMN])} "
+                f"!= completion length {len(row['completion_input_ids'])}"
+            )
+    return has_weights
 
 
 def _group_tensors(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
@@ -52,7 +68,9 @@ class OfflineGRPODataCollatorWithPadding:
         completion_input_ids = []
         substituted_completion: list[bool] = []
         ref_logps: list[torch.Tensor] = []
+        tok_weights: list[torch.Tensor] = []
         has_ref_logps = _has_reference_rows(features)
+        has_tok_weights = _has_token_weight_rows(features)
 
         for example in features:
             # Never empty: the trainer's tokenize map refuses a prompt with no tokens.
@@ -63,6 +81,9 @@ class OfflineGRPODataCollatorWithPadding:
             if has_ref_logps:
                 values = example[REF_PER_TOKEN_LOGPS_COLUMN]
                 ref_logps.append(torch.tensor(values or [0.0], dtype=torch.float32))
+            if has_tok_weights:
+                wvals = example[COMPLETION_TOKEN_WEIGHTS_COLUMN]
+                tok_weights.append(torch.tensor(wvals if comp_ids else [0.0], dtype=torch.float32))
             if not comp_ids:
                 if is_global_main_process():
                     logger.warning("Empty completion_input_ids found, using pad token")
@@ -86,6 +107,8 @@ class OfflineGRPODataCollatorWithPadding:
         }
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
+        if has_tok_weights:
+            output[COMPLETION_TOKEN_WEIGHTS_COLUMN] = pad(tok_weights, padding_value=0.0)
 
         return output
 
@@ -104,10 +127,12 @@ class OfflineGRPOCPDataCollatorWithPadding:
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         has_reference = _has_reference_rows(features)
+        has_tok_weights = _has_token_weight_rows(features)
 
         rows: list[list[int]] = []
         labels: list[list[int]] = []
         references: list[list[float]] = []
+        weights: list[list[float]] = []
         for row in features:
             prompt = row["prompt_input_ids"]
             completion = row["completion_input_ids"]
@@ -118,6 +143,9 @@ class OfflineGRPOCPDataCollatorWithPadding:
             if has_reference:
                 values = row[REF_PER_TOKEN_LOGPS_COLUMN]
                 references.append([0.0] * len(prompt) + list(values or [0.0]))
+            if has_tok_weights:
+                wvals = row[COMPLETION_TOKEN_WEIGHTS_COLUMN]
+                weights.append([0.0] * len(prompt) + (list(wvals) if completion else [0.0]))
 
         width = max(len(row) for row in rows)
         width = max(self.cp_size, ((width + self.cp_size - 1) // self.cp_size) * self.cp_size)
@@ -125,6 +153,7 @@ class OfflineGRPOCPDataCollatorWithPadding:
         attention = torch.zeros_like(token_rows)
         target_rows = torch.full_like(token_rows, LABEL_IGNORE_INDEX)
         reference_rows = torch.zeros((len(rows), width), dtype=torch.float32) if has_reference else None
+        weight_rows = torch.zeros((len(rows), width), dtype=torch.float32) if has_tok_weights else None
         for index, (tokens, targets) in enumerate(zip(rows, labels, strict=True)):
             token_rows[index, : len(tokens)] = torch.tensor(tokens, dtype=torch.long)
             target_rows[index, : len(targets)] = torch.tensor(targets, dtype=torch.long)
@@ -133,6 +162,8 @@ class OfflineGRPOCPDataCollatorWithPadding:
                 attention[index, len(features[index]["prompt_input_ids"])] = 0
             if reference_rows is not None:
                 reference_rows[index, : len(references[index])] = torch.tensor(references[index], dtype=torch.float32)
+            if weight_rows is not None:
+                weight_rows[index, : len(weights[index])] = torch.tensor(weights[index], dtype=torch.float32)
 
         output = {
             "input_ids": token_rows,
@@ -142,4 +173,6 @@ class OfflineGRPOCPDataCollatorWithPadding:
         }
         if reference_rows is not None:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = reference_rows
+        if weight_rows is not None:
+            output[COMPLETION_TOKEN_WEIGHTS_COLUMN] = weight_rows
         return output

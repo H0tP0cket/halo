@@ -1,0 +1,55 @@
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+reset_sinks: false
+attn_implementation: flex_attention
+moe_balancing: none
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+
+
+dataset:
+  - /tmp/ds_grpo_repo_split
+chat_template: /vol/jobs/prod_s1_arm_c_pfw3_det/gpt-oss-harmony-verifier.jinja
+force_chat_template: true
+
+generate_eval_examples: false
+advantage_method: z_norm
+loss_type: grpo
+policy_gradient_formulation: prob_weighted
+kl_beta: 0.04
+min_log_prob: -3.0
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+group_paired: true
+final_channel_weight: 3.0
+
+max_prompt_length: 24576
+max_completion_length: 4096
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+num_train_epochs: 1.0
+learning_rate: 1e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 5
+logging_steps: 1
+logging_first_step: true
+save_strategy: steps
+save_steps: 20
+save_total_limit: 4
+save_only_model: true
+eval_strategy: epoch
+report_to: none
+remove_unused_columns: false
+dataloader_drop_last: true
+output_dir: /tmp/ckpt_prod_s1_arm_c_pfw3_det
+seed: 42

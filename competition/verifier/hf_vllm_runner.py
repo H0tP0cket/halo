@@ -44,14 +44,15 @@ _TOOL_CHANNEL_LINE = "\nCalls to these tools must go to the commentary channel: 
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    with path.open(encoding="utf-8") as fh:
+        return [json.loads(ln) for ln in fh if ln.strip()]
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
         for r in rows:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(r, ensure_ascii=True) + "\n")
 
 
 def _render_verifier_prompt(tok: Any, sys_txt: str, usr_txt: str, reasoning_effort: str = "medium") -> str:
