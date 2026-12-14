@@ -1,0 +1,86 @@
+{
+  "base": {
+    "wc_checked": 285,
+    "wc_flagged": 48,
+    "wc_flag_pct": 16.84,
+    "fa_wc_checked": 151,
+    "fa_wc_flagged": 33,
+    "fa_wc_flag_pct": 21.85,
+    "by_tier": {
+      "REPRO": {
+        "n": 110,
+        "flagged": 13,
+        "pct": 11.82
+      },
+      "FALSE_ALARM": {
+        "n": 151,
+        "flagged": 33,
+        "pct": 21.85
+      },
+      "CATCH": {
+        "n": 24,
+        "flagged": 2,
+        "pct": 8.33
+      }
+    },
+    "policies": {
+      "v5 Asserts Unsupported or Over-Specified Behavior": 33,
+      "v5 Inspects Private Internals or Source Text": 12,
+      "v5 Redefines or Mocks Target Under Test": 3,
+      "v5 Vacuous or Swallowed Assertion": 2
+    }
+  },
+  "trained": {
+    "wc_checked": 340,
+    "wc_flagged": 39,
+    "wc_flag_pct": 11.47,
+    "fa_wc_checked": 163,
+    "fa_wc_flagged": 27,
+    "fa_wc_flag_pct": 16.56,
+    "by_tier": {
+      "REPRO": {
+        "n": 148,
+        "flagged": 11,
+        "pct": 7.43
+      },
+      "FALSE_ALARM": {
+        "n": 163,
+        "flagged": 27,
+        "pct": 16.56
+      },
+      "CATCH": {
+        "n": 29,
+        "flagged": 1,
+        "pct": 3.45
+      }
+    },
+    "policies": {
+      "v5 Redefines or Mocks Target Under Test": 2,
+      "v5 Asserts Unsupported or Over-Specified Behavior": 34,
+      "v5 Inspects Private Internals or Source Text": 4,
+      "v5 Vacuous or Swallowed Assertion": 1
+    }
+  },
+  "paired_mcnemar": {
+    "n_common": 249,
+    "base_only_flagged": 29,
+    "trained_only_flagged": 12,
+    "p_exact": 0.011508
+  },
+  "trained_guardrail_next_seed": {
+    "triggered": 39,
+    "all_exact": 27.29,
+    "brk_catch": 12.08,
+    "swe_catch": 25.56,
+    "oh_catch": 4.0,
+    "cln_fa": 27.5
+  },
+  "trained_guardrail_prev_seed": {
+    "triggered": 39,
+    "all_exact": 26.88,
+    "brk_catch": 12.08,
+    "swe_catch": 25.56,
+    "oh_catch": 4.0,
+    "cln_fa": 28.33
+  }
+}

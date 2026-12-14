@@ -1,0 +1,10 @@
+{
+  "release_commit": "b242dba643dade92bff163b35235023ba6e43e21",
+  "prepare_sec": 52.84,
+  "eval_sec": 2069.56,
+  "eval_minutes": 34.49,
+  "total_sec": 2132.96,
+  "total_minutes": 35.55,
+  "grade_workers": 12,
+  "out_bytes": 18301528
+}
